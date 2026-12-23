@@ -1,0 +1,459 @@
+//! Fun things to put on each board: the catalogue behind the Projects page.
+//!
+//! Three kinds of entry:
+//! - built-in projects written for Mix Flasher (compiled into the app, built on this computer);
+//! - ready-made firmware from the project's official download, pinned to one version and checked
+//!   against the SHA-256 recorded here before anything is written;
+//! - open-source projects built from their source at a pinned version (the commit is checked).
+//!
+//! Nothing here writes to a board by itself: entries are picked by the person, put on the
+//! "going on this board" list, and only written when they press Write.
+
+use crate::connect::Board;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Category {
+    Games,
+    Lights,
+    Sound,
+    Sensors,
+    Wireless,
+    Tools,
+    Python,
+}
+
+impl Category {
+    pub const ALL: [Category; 7] = [Category::Games, Category::Lights, Category::Sound, Category::Sensors, Category::Wireless, Category::Tools, Category::Python];
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Games => "Games",
+            Category::Lights => "Lights",
+            Category::Sound => "Sound and music",
+            Category::Sensors => "Sensors",
+            Category::Wireless => "Wireless",
+            Category::Tools => "Tools",
+            Category::Python => "Python on the board",
+        }
+    }
+}
+
+/// An Arduino library, by its name in the Arduino library list, at a fixed version.
+#[derive(Debug, Clone, Copy)]
+pub struct Lib {
+    pub name: &'static str,
+    pub version: &'static str,
+}
+
+/// A file shipped inside the app.
+#[derive(Debug, Clone, Copy)]
+pub struct SrcFile {
+    pub path: &'static str,
+    pub body: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    /// Copied to the Pico's BOOTSEL drive.
+    Uf2,
+    /// A complete ESP32 image written from address 0.
+    EspFull,
+}
+
+/// A ready-made firmware file for one board (and one variant of it, when there are several).
+#[derive(Debug, Clone, Copy)]
+pub struct Image {
+    pub board: Board,
+    /// Empty when the board has only one choice; otherwise what to ask ("Pico W", ...).
+    pub variant: &'static str,
+    pub url: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
+    pub kind: ImageKind,
+}
+
+/// One PlatformIO build of a source project.
+#[derive(Debug, Clone, Copy)]
+pub struct PioEnv {
+    pub board: Board,
+    pub env: &'static str,
+    /// Flash size in MB this build needs, if it matters (checked on the board first).
+    pub flash_mb: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum How {
+    /// An Arduino sketch built with arduino-cli. `wifi` picks the Pico W build.
+    Sketch { name: &'static str, files: &'static [SrcFile], libs: &'static [Lib], wifi: bool },
+    /// Ready-made firmware files.
+    Images(&'static [Image]),
+    /// A PlatformIO project fetched at a pinned commit and built here.
+    Source { repo: &'static str, tag: &'static str, commit: &'static str, envs: &'static [PioEnv] },
+    /// Files copied onto a Flipper's SD card.
+    FlipperFiles { dir: &'static str, files: &'static [SrcFile] },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Written for Mix Flasher.
+    BuiltIn,
+    /// Someone else's project: shown with its name, home page and licence.
+    Project { by: &'static str, home: &'static str, licence: &'static str },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Fun {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub categories: &'static [Category],
+    pub boards: &'static [Board],
+    pub summary: &'static str,
+    /// Parts needed besides the board and cable. Empty: nothing to wire.
+    pub parts: &'static [&'static str],
+    /// Extra words the search matches.
+    pub keywords: &'static str,
+    pub source: Source,
+    pub how: How,
+}
+
+impl Fun {
+    /// True if this is the board's whole program (it replaces what's there). Flipper files and
+    /// Python files sit next to what's there instead.
+    #[must_use]
+    pub fn replaces_program(&self) -> bool {
+        !matches!(self.how, How::FlipperFiles { .. })
+    }
+
+    /// The choices to ask about for `board` (e.g. "Pico" / "Pico W"). Empty: nothing to ask.
+    #[must_use]
+    pub fn variants(&self, board: Board) -> Vec<&'static str> {
+        match self.how {
+            How::Images(imgs) => imgs.iter().filter(|i| i.board == board && !i.variant.is_empty()).map(|i| i.variant).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+const CP_HOME: Source = Source::Project { by: "Adafruit", home: "https://circuitpython.org", licence: "MIT" };
+
+/// Every catalogue entry.
+pub static FUN: &[Fun] = &[
+    Fun { id: "uno-simon-says", title: "Simon says", categories: &[Category::Games], boards: &[Board::Uno], summary: "Watch the lights, then press the buttons in the same order. It gets faster every level.", parts: &["4 LEDs", "4 buttons", "passive buzzer", "4 x 220 Ω resistors"], keywords: "simon memory game buttons leds buzzer", source: Source::BuiltIn,
+        how: How::Sketch { name: "simon-says", files: &[SrcFile { path: "simon-says/simon-says.ino", body: include_str!("../../../projects/fun/uno/simon-says/simon-says.ino") }], libs: &[], wifi: false } },
+    Fun { id: "uno-reaction-timer", title: "Reaction timer", categories: &[Category::Games], boards: &[Board::Uno], summary: "Wait for the light, then hit the button. Shows your time and your best.", parts: &["1 button"], keywords: "reflex speed game button", source: Source::BuiltIn,
+        how: How::Sketch { name: "reaction-timer", files: &[SrcFile { path: "reaction-timer/reaction-timer.ino", body: include_str!("../../../projects/fun/uno/reaction-timer/reaction-timer.ino") }], libs: &[], wifi: false } },
+    Fun { id: "uno-distance-display", title: "Distance meter", categories: &[Category::Sensors], boards: &[Board::Uno], summary: "The ultrasonic sensor measures distance and the LCD shows centimetres and a bar.", parts: &["HC-SR04 ultrasonic sensor", "LCD1602", "10k potentiometer"], keywords: "ultrasonic sonar lcd ruler measure", source: Source::BuiltIn,
+        how: How::Sketch { name: "distance-display", files: &[SrcFile { path: "distance-display/distance-display.ino", body: include_str!("../../../projects/fun/uno/distance-display/distance-display.ino") }], libs: &[Lib { name: "LiquidCrystal", version: "1.0.7" }], wifi: false } },
+    Fun { id: "uno-theremin", title: "Hand theremin", categories: &[Category::Sound], boards: &[Board::Uno], summary: "Wave your hand over the ultrasonic sensor to play notes, like a theremin.", parts: &["HC-SR04 ultrasonic sensor", "passive buzzer"], keywords: "music instrument ultrasonic buzzer", source: Source::BuiltIn,
+        how: How::Sketch { name: "theremin", files: &[SrcFile { path: "theremin/theremin.ino", body: include_str!("../../../projects/fun/uno/theremin/theremin.ino") }], libs: &[], wifi: false } },
+    Fun { id: "uno-servo-radar", title: "Servo radar", categories: &[Category::Sensors], boards: &[Board::Uno], summary: "A servo sweeps the ultrasonic sensor back and forth and draws what it finds.", parts: &["SG90 servo", "HC-SR04 ultrasonic sensor"], keywords: "radar sonar servo scan", source: Source::BuiltIn,
+        how: How::Sketch { name: "servo-radar", files: &[SrcFile { path: "servo-radar/servo-radar.ino", body: include_str!("../../../projects/fun/uno/servo-radar/servo-radar.ino") }], libs: &[Lib { name: "Servo", version: "1.3.0" }], wifi: false } },
+    Fun { id: "uno-dice", title: "Electronic dice", categories: &[Category::Games], boards: &[Board::Uno], summary: "Press the button: the digit rolls, slows down and lands on 1 to 6.", parts: &["1-digit 7-segment display", "button", "7 x 220 Ω resistors"], keywords: "dice random seven segment display", source: Source::BuiltIn,
+        how: How::Sketch { name: "dice", files: &[SrcFile { path: "dice/dice.ino", body: include_str!("../../../projects/fun/uno/dice/dice.ino") }], libs: &[], wifi: false } },
+    Fun { id: "uno-snake", title: "Snake on an LED matrix", categories: &[Category::Games], boards: &[Board::Uno], summary: "The classic snake game on the 8x8 LED matrix, steered with the joystick.", parts: &["MAX7219 8x8 LED matrix", "joystick"], keywords: "snake game matrix joystick max7219", source: Source::BuiltIn,
+        how: How::Sketch { name: "snake", files: &[SrcFile { path: "snake/snake.ino", body: include_str!("../../../projects/fun/uno/snake/snake.ino") }], libs: &[Lib { name: "LedControl", version: "1.0.6" }], wifi: false } },
+    Fun { id: "uno-card-lock", title: "Card lock light", categories: &[Category::Sensors], boards: &[Board::Uno], summary: "The first RFID card you scan becomes the key: green for the key, red for anything else.", parts: &["RC522 RFID reader (3.3 V only)", "card or tag", "green and red LEDs"], keywords: "rfid nfc card lock access", source: Source::BuiltIn,
+        how: How::Sketch { name: "card-lock", files: &[SrcFile { path: "card-lock/card-lock.ino", body: include_str!("../../../projects/fun/uno/card-lock/card-lock.ino") }], libs: &[Lib { name: "MFRC522", version: "1.4.12" }], wifi: false } },
+    Fun { id: "uno-remote-lights", title: "Remote-control lights", categories: &[Category::Wireless], boards: &[Board::Uno], summary: "Use the kit's IR remote to switch three LEDs on and off.", parts: &["IR receiver", "IR remote", "3 LEDs"], keywords: "infrared ir remote control leds", source: Source::BuiltIn,
+        how: How::Sketch { name: "remote-lights", files: &[SrcFile { path: "remote-lights/remote-lights.ino", body: include_str!("../../../projects/fun/uno/remote-lights/remote-lights.ino") }], libs: &[Lib { name: "IRremote", version: "4.7.1" }], wifi: false } },
+    Fun { id: "uno-weather-station", title: "Weather station", categories: &[Category::Sensors], boards: &[Board::Uno], summary: "Temperature and humidity on the LCD, with the day's high and low.", parts: &["DHT11 sensor", "LCD1602", "10k potentiometer"], keywords: "temperature humidity dht11 lcd weather", source: Source::BuiltIn,
+        how: How::Sketch { name: "weather-station", files: &[SrcFile { path: "weather-station/weather-station.ino", body: include_str!("../../../projects/fun/uno/weather-station/weather-station.ino") }], libs: &[Lib { name: "LiquidCrystal", version: "1.0.7" }, Lib { name: "SimpleDHT", version: "1.0.15" }], wifi: false } },
+    Fun { id: "uno-buzzer-songs", title: "Song box", categories: &[Category::Sound], boards: &[Board::Uno], summary: "Plays tunes on the passive buzzer; press the button for the next song.", parts: &["passive buzzer", "button"], keywords: "music songs melody buzzer", source: Source::BuiltIn,
+        how: How::Sketch { name: "buzzer-songs", files: &[SrcFile { path: "buzzer-songs/buzzer-songs.ino", body: include_str!("../../../projects/fun/uno/buzzer-songs/buzzer-songs.ino") }], libs: &[], wifi: false } },
+    Fun { id: "uno-night-light", title: "Night light", categories: &[Category::Lights], boards: &[Board::Uno], summary: "The darker the room gets, the brighter the LED glows.", parts: &["photoresistor", "10k resistor", "LED"], keywords: "light sensor ldr photoresistor led", source: Source::BuiltIn,
+        how: How::Sketch { name: "night-light", files: &[SrcFile { path: "night-light/night-light.ino", body: include_str!("../../../projects/fun/uno/night-light/night-light.ino") }], libs: &[], wifi: false } },
+    Fun { id: "esp-wifi-light-switch", title: "Wi-Fi light switch", categories: &[Category::Wireless, Category::Lights], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "The board makes its own Wi-Fi network: join it with your phone and pick a colour for its light.", parts: &[], keywords: "wifi web phone remote led colour hotspot", source: Source::BuiltIn,
+        how: How::Sketch { name: "wifi-light-switch", files: &[SrcFile { path: "wifi-light-switch/wifi-light-switch.ino", body: include_str!("../../../projects/fun/esp32/wifi-light-switch/wifi-light-switch.ino") }, SrcFile { path: "wifi-light-switch/board_light.h", body: include_str!("../../../projects/fun/esp32/wifi-light-switch/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "esp-reaction-game", title: "Reaction game", categories: &[Category::Games], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "When the light turns green, press BOOT as fast as you can. Nothing to wire.", parts: &[], keywords: "reflex speed game button", source: Source::BuiltIn,
+        how: How::Sketch { name: "reaction-game", files: &[SrcFile { path: "reaction-game/reaction-game.ino", body: include_str!("../../../projects/fun/esp32/reaction-game/reaction-game.ino") }, SrcFile { path: "reaction-game/board_light.h", body: include_str!("../../../projects/fun/esp32/reaction-game/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "esp-air-busyness", title: "How busy is the air?", categories: &[Category::Wireless, Category::Sensors], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "Counts the Wi-Fi networks around you and shows which channels are crowded. Only listens.", parts: &[], keywords: "wifi scanner channels signal", source: Source::BuiltIn,
+        how: How::Sketch { name: "air-busyness", files: &[SrcFile { path: "air-busyness/air-busyness.ino", body: include_str!("../../../projects/fun/esp32/air-busyness/air-busyness.ino") }, SrcFile { path: "air-busyness/board_light.h", body: include_str!("../../../projects/fun/esp32/air-busyness/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "esp-bluetooth-name-tag", title: "Bluetooth name tag", categories: &[Category::Wireless], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "The board shows up in your phone's Bluetooth list with a name you choose.", parts: &[], keywords: "bluetooth ble beacon name", source: Source::BuiltIn,
+        how: How::Sketch { name: "bluetooth-name-tag", files: &[SrcFile { path: "bluetooth-name-tag/bluetooth-name-tag.ino", body: include_str!("../../../projects/fun/esp32/bluetooth-name-tag/bluetooth-name-tag.ino") }, SrcFile { path: "bluetooth-name-tag/board_light.h", body: include_str!("../../../projects/fun/esp32/bluetooth-name-tag/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "esp-touch-piano", title: "Touch piano", categories: &[Category::Sound], boards: &[Board::Esp32, Board::Esp32S3], summary: "Touch wires to play notes. Needs a board with touch pins: the original ESP32 or the S3.", parts: &["8 short wires", "passive buzzer"], keywords: "music touch piano capacitive", source: Source::BuiltIn,
+        how: How::Sketch { name: "touch-piano", files: &[SrcFile { path: "touch-piano/touch-piano.ino", body: include_str!("../../../projects/fun/esp32/touch-piano/touch-piano.ino") }, SrcFile { path: "touch-piano/board_light.h", body: include_str!("../../../projects/fun/esp32/touch-piano/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "pico-morse-blinker", title: "Morse code blinker", categories: &[Category::Lights], boards: &[Board::Pico, Board::Pico2], summary: "Type a message and the Pico blinks it in Morse code.", parts: &[], keywords: "morse code led message", source: Source::BuiltIn,
+        how: How::Sketch { name: "morse-blinker", files: &[SrcFile { path: "morse-blinker/morse-blinker.ino", body: include_str!("../../../projects/fun/pico/morse-blinker/morse-blinker.ino") }], libs: &[], wifi: false } },
+    Fun { id: "pico-bootsel-reaction", title: "BOOTSEL reaction game", categories: &[Category::Games], boards: &[Board::Pico, Board::Pico2], summary: "When the LED comes on, press the BOOTSEL button. Nothing to wire.", parts: &[], keywords: "reflex speed game button", source: Source::BuiltIn,
+        how: How::Sketch { name: "bootsel-reaction", files: &[SrcFile { path: "bootsel-reaction/bootsel-reaction.ino", body: include_str!("../../../projects/fun/pico/bootsel-reaction/bootsel-reaction.ino") }], libs: &[], wifi: false } },
+    Fun { id: "pico-thermometer", title: "Chip thermometer", categories: &[Category::Sensors], boards: &[Board::Pico, Board::Pico2], summary: "Reads the chip's own temperature sensor and blinks faster as it warms up.", parts: &[], keywords: "temperature sensor", source: Source::BuiltIn,
+        how: How::Sketch { name: "thermometer", files: &[SrcFile { path: "thermometer/thermometer.ino", body: include_str!("../../../projects/fun/pico/thermometer/thermometer.ino") }], libs: &[], wifi: false } },
+    Fun { id: "pico-mute-button", title: "Mute button", categories: &[Category::Tools], boards: &[Board::Pico, Board::Pico2], summary: "A big button that mutes and unmutes this computer's sound, like a media key.", parts: &["button"], keywords: "usb keyboard media key mute macro", source: Source::BuiltIn,
+        how: How::Sketch { name: "mute-button", files: &[SrcFile { path: "mute-button/mute-button.ino", body: include_str!("../../../projects/fun/pico/mute-button/mute-button.ino") }], libs: &[], wifi: false } },
+    Fun { id: "pico-picow-light-switch", title: "Wi-Fi light switch (Pico W)", categories: &[Category::Wireless, Category::Lights], boards: &[Board::Pico, Board::Pico2], summary: "The Pico W makes its own Wi-Fi network: switch its LED from your phone.", parts: &[], keywords: "wifi web phone remote led hotspot", source: Source::BuiltIn,
+        how: How::Sketch { name: "picow-light-switch", files: &[SrcFile { path: "picow-light-switch/picow-light-switch.ino", body: include_str!("../../../projects/fun/pico/picow-light-switch/picow-light-switch.ino") }], libs: &[], wifi: true } },
+    Fun { id: "flipper-songs", title: "Song pack for Music Player", categories: &[Category::Sound], boards: &[Board::FlipperZero], summary: "Five classic tunes (Ode to Joy, Für Elise, Twinkle Twinkle, Korobeiniki, When the Saints) for the Flipper's built-in Music Player.", parts: &[], keywords: "music songs melody player fmf", source: Source::BuiltIn,
+        how: How::FlipperFiles { dir: "/ext/music_player", files: &[SrcFile { path: "fur_elise.fmf", body: include_str!("../../../projects/fun/flipper/songs/fur_elise.fmf") }, SrcFile { path: "korobeiniki.fmf", body: include_str!("../../../projects/fun/flipper/songs/korobeiniki.fmf") }, SrcFile { path: "ode_to_joy.fmf", body: include_str!("../../../projects/fun/flipper/songs/ode_to_joy.fmf") }, SrcFile { path: "twinkle_twinkle.fmf", body: include_str!("../../../projects/fun/flipper/songs/twinkle_twinkle.fmf") }, SrcFile { path: "when_the_saints.fmf", body: include_str!("../../../projects/fun/flipper/songs/when_the_saints.fmf") }] } },
+    Fun { id: "flipper-christmas", title: "Christmas song pack", categories: &[Category::Sound], boards: &[Board::FlipperZero], summary: "Jingle Bells, We Wish You a Merry Christmas, Deck the Halls and Silent Night for the Flipper's built-in Music Player.", parts: &[], keywords: "music songs christmas holiday carols fmf", source: Source::BuiltIn,
+        how: How::FlipperFiles { dir: "/ext/music_player", files: &[SrcFile { path: "deck_the_halls.fmf", body: include_str!("../../../projects/fun/flipper/christmas/deck_the_halls.fmf") }, SrcFile { path: "jingle_bells.fmf", body: include_str!("../../../projects/fun/flipper/christmas/jingle_bells.fmf") }, SrcFile { path: "silent_night.fmf", body: include_str!("../../../projects/fun/flipper/christmas/silent_night.fmf") }, SrcFile { path: "we_wish_you.fmf", body: include_str!("../../../projects/fun/flipper/christmas/we_wish_you.fmf") }] } },
+    Fun {
+        id: "circuitpython",
+        title: "CircuitPython",
+        categories: &[Category::Python, Category::Tools],
+        boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Pico, Board::Pico2],
+        summary: "Program the board in Python: it shows up as a drive (on the Pico and S3), and you edit code.py. Version 10.3.2.",
+        parts: &[],
+        keywords: "python micropython circuitpython code.py repl beginner",
+        source: CP_HOME,
+        how: How::Images(&[
+            Image { board: Board::Pico, variant: "Pico (no Wi-Fi)", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico/en_US/adafruit-circuitpython-raspberry_pi_pico-en_US-10.3.2.uf2", sha256: "e62df4b66a4f2f68c5920dbca151e1a2caccb66bd1de7545e8d3fe19cfc7b913", size: 1_959_424, kind: ImageKind::Uf2 },
+            Image { board: Board::Pico, variant: "Pico W (with Wi-Fi)", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico_w/en_US/adafruit-circuitpython-raspberry_pi_pico_w-en_US-10.3.2.uf2", sha256: "c8c117622ce73a8d9ff665b635a8a6d968c9868b51b8fed6cbf448416bafa75a", size: 3_069_952, kind: ImageKind::Uf2 },
+            Image { board: Board::Pico2, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico2/en_US/adafruit-circuitpython-raspberry_pi_pico2-en_US-10.3.2.uf2", sha256: "9d3372b23115977950769363390f2f97dac8b8cc3eb6853be47d5911c988e875", size: 1_834_496, kind: ImageKind::Uf2 },
+            Image { board: Board::Esp32S3, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32s3_devkitc_1_n8r8/en_US/adafruit-circuitpython-espressif_esp32s3_devkitc_1_n8r8-en_US-10.3.2.bin", sha256: "ba4f31ce314f7843b7a7a216e6e7b650b553b445fb67e7b53d08874bc8bb54a8", size: 2_012_544, kind: ImageKind::EspFull },
+            Image { board: Board::Esp32C3, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32c3_devkitm_1_n4/en_US/adafruit-circuitpython-espressif_esp32c3_devkitm_1_n4-en_US-10.3.2.bin", sha256: "b23fa8a3439bb546c6877907950231a2b58dc0073072bf26b1f407595b665c8c", size: 1_883_280, kind: ImageKind::EspFull },
+            Image { board: Board::Esp32C6, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32c6_devkitc_1_n8/en_US/adafruit-circuitpython-espressif_esp32c6_devkitc_1_n8-en_US-10.3.2.bin", sha256: "ba689cfb8d1c9dc912cb0bfa21457456fa988e4fcfb5bd87bca20cedfabe41bd", size: 2_047_520, kind: ImageKind::EspFull },
+            Image { board: Board::Esp32, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32_devkitc_v4_wroom_32e/en_US/adafruit-circuitpython-espressif_esp32_devkitc_v4_wroom_32e-en_US-10.3.2.bin", sha256: "0b1c7a9b5451b285769b2b9c837f80d64f0996e009fe7e7624a49b74e137dcd5", size: 1_810_976, kind: ImageKind::EspFull },
+        ]),
+    },
+    Fun {
+        id: "debugprobe",
+        title: "Debug probe",
+        categories: &[Category::Tools],
+        boards: &[Board::Pico, Board::Pico2],
+        summary: "Turns the Pico into Raspberry Pi's official debug probe: program and debug other boards (STM32, nRF, another Pico) over SWD, plus a USB serial port. Version 2.2.3.",
+        parts: &["jumper wires to the other board's SWD pins"],
+        keywords: "swd debugger cmsis-dap openocd probe-rs picoprobe uart",
+        source: Source::Project { by: "Raspberry Pi", home: "https://github.com/raspberrypi/debugprobe", licence: "MIT" },
+        how: How::Images(&[
+            Image { board: Board::Pico, variant: "", url: "https://github.com/raspberrypi/debugprobe/releases/download/debugprobe-v2.2.3/debugprobe_on_pico.uf2", sha256: "a79f2c7889e40eda515a6828ede912e0eb72a08cc811f41c78aa5019dd5a05d6", size: 77_312, kind: ImageKind::Uf2 },
+            Image { board: Board::Pico2, variant: "", url: "https://github.com/raspberrypi/debugprobe/releases/download/debugprobe-v2.2.3/debugprobe_on_pico2.uf2", sha256: "86261312c38b29aaa6a7e534bdfa614588028257c8d720149258ffb0169d52c5", size: 72_704, kind: ImageKind::Uf2 },
+        ]),
+    },
+    Fun {
+        id: "gp2040-ce",
+        title: "Game controller (GP2040-CE)",
+        categories: &[Category::Games, Category::Tools],
+        boards: &[Board::Pico],
+        summary: "Turns the Pico into a fast USB game controller for PC, Switch, PlayStation and Xbox: wire arcade buttons to its pins. Version 0.7.12.",
+        parts: &["arcade buttons or any push buttons", "wires"],
+        keywords: "gamepad controller arcade fightstick hitbox usb xinput switch",
+        source: Source::Project { by: "Open Stick Community", home: "https://gp2040-ce.info", licence: "MIT" },
+        how: How::Images(&[Image { board: Board::Pico, variant: "", url: "https://github.com/OpenStickCommunity/GP2040-CE/releases/download/v0.7.12/GP2040-CE_0.7.12_Pico.uf2", sha256: "bbbb3dab7e5d1d1ccdb37de12b74e974862381b71e3d3c9a60cc574b9f93d8fe", size: 2_426_880, kind: ImageKind::Uf2 }]),
+    },
+    Fun {
+        id: "wled",
+        title: "WLED light effects",
+        categories: &[Category::Lights, Category::Wireless],
+        boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3],
+        summary: "Hundreds of effects for addressable LED strips (WS2812B / NeoPixel), controlled from your phone. Version 0.15.5, built from source.",
+        parts: &["WS2812B LED strip", "5 V power supply big enough for the strip"],
+        keywords: "led strip neopixel ws2812 rgb effects ambient lighting",
+        source: Source::Project { by: "WLED", home: "https://kno.wled.ge", licence: "EUPL-1.2" },
+        how: How::Source {
+            repo: "https://github.com/wled/WLED",
+            tag: "v0.15.5",
+            commit: "c2b968a7019c2dc76b09225ade0dc847946a8cb0",
+            envs: &[
+                PioEnv { board: Board::Esp32, env: "esp32dev", flash_mb: None },
+                PioEnv { board: Board::Esp32C3, env: "esp32c3dev", flash_mb: None },
+                PioEnv { board: Board::Esp32S3, env: "esp32s3dev_8MB_opi", flash_mb: Some(8) },
+                PioEnv { board: Board::Esp32S3, env: "esp32s3dev_16MB_opi", flash_mb: Some(16) },
+                PioEnv { board: Board::Esp32S3, env: "esp32s3_4M_qspi", flash_mb: Some(4) },
+            ],
+        },
+    },
+    Fun {
+        id: "nerdminer",
+        title: "NerdMiner (Bitcoin lottery)",
+        categories: &[Category::Games, Category::Wireless],
+        boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3],
+        summary: "A tiny Bitcoin miner: the chance of winning a block is like a lottery ticket, but it's a fun way to learn how mining works. Needs your Wi-Fi and a wallet address, set from your phone after it starts. Version 1.8.3, built from source.",
+        parts: &[],
+        keywords: "bitcoin crypto miner lottery solo mining",
+        source: Source::Project { by: "BitMaker", home: "https://github.com/BitMaker-hub/NerdMiner_v2", licence: "see project" },
+        how: How::Source {
+            repo: "https://github.com/BitMaker-hub/NerdMiner_v2",
+            tag: "nerdminer-release-V1.8.3",
+            commit: "a26865f7cdd9ac1a81c5b0a7c355e23cf4a1d568",
+            envs: &[
+                PioEnv { board: Board::Esp32, env: "ESP32-devKitv1", flash_mb: None },
+                PioEnv { board: Board::Esp32S3, env: "ESP32-S3-devKitv1", flash_mb: None },
+                PioEnv { board: Board::Esp32C3, env: "ESP32-C3-devKitmv1", flash_mb: None },
+            ],
+        },
+    },
+    Fun {
+        id: "esp32-bus-pirate",
+        title: "ESP32 Bus Pirate",
+        categories: &[Category::Tools],
+        boards: &[Board::Esp32S3],
+        summary: "A hardware hacking multi-tool: talk to I2C, SPI, UART and 1-Wire chips from a web page or terminal. For your own devices. Version 1.8, built from source.",
+        parts: &["jumper wires"],
+        keywords: "bus pirate i2c spi uart 1-wire jtag logic hardware tool",
+        source: Source::Project { by: "geo-tp", home: "https://github.com/geo-tp/ESP32-Bus-Pirate", licence: "MIT" },
+        how: How::Source {
+            repo: "https://github.com/geo-tp/ESP32-Bus-Pirate",
+            tag: "v1.8",
+            commit: "8a91778e25b699c59f34542d8ea8d405fa7e4020",
+            envs: &[PioEnv { board: Board::Esp32S3, env: "s3-devkit", flash_mb: None }],
+        },
+    },
+];
+
+/// arduino-cli board name for a sketch.
+#[must_use]
+pub fn fqbn(board: Board, wifi: bool) -> Option<&'static str> {
+    Some(match board {
+        Board::Esp32 => "esp32:esp32:esp32",
+        Board::Esp32S3 => "esp32:esp32:esp32s3",
+        Board::Esp32C3 => "esp32:esp32:esp32c3",
+        Board::Esp32C6 => "esp32:esp32:esp32c6",
+        Board::Esp32C5 => "esp32:esp32:esp32c5",
+        Board::Pico if wifi => "rp2040:rp2040:rpipicow",
+        Board::Pico2 if wifi => "rp2040:rp2040:rpipico2w",
+        Board::Pico => "rp2040:rp2040:rpipico",
+        Board::Pico2 => "rp2040:rp2040:rpipico2",
+        Board::Uno => "arduino:avr:uno",
+        Board::FlipperZero => return None,
+    })
+}
+
+#[must_use]
+pub fn find(id: &str) -> Option<&'static Fun> {
+    FUN.iter().find(|f| f.id == id)
+}
+
+/// Everything for one board.
+pub fn for_board(board: Board) -> impl Iterator<Item = &'static Fun> {
+    FUN.iter().filter(move |f| f.boards.contains(&board))
+}
+
+/// Search the catalogue. With `board`, only entries for that board; without, every board.
+/// Every word must match somewhere (title, summary, keywords, category, parts or board name).
+/// Title matches rank first. An empty query lists everything.
+#[must_use]
+pub fn search(board: Option<Board>, query: &str, category: Option<Category>) -> Vec<&'static Fun> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut hits: Vec<(u32, &'static Fun)> = FUN
+        .iter()
+        .filter(|f| board.is_none_or(|b| f.boards.contains(&b)))
+        .filter(|f| category.is_none_or(|c| f.categories.contains(&c)))
+        .filter_map(|f| {
+            let title = f.title.to_lowercase();
+            let rest = format!(
+                "{} {} {} {} {}",
+                f.summary.to_lowercase(),
+                f.keywords,
+                f.categories.iter().map(|c| c.name().to_lowercase()).collect::<Vec<_>>().join(" "),
+                f.parts.join(" ").to_lowercase(),
+                f.boards.iter().map(|b| b.name().to_lowercase()).collect::<Vec<_>>().join(" ")
+            );
+            let mut score = 0;
+            for w in &words {
+                if title.contains(w.as_str()) {
+                    score += 3;
+                } else if rest.contains(w.as_str()) {
+                    score += 1;
+                } else {
+                    return None;
+                }
+            }
+            Some((score, f))
+        })
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.title.cmp(b.1.title)));
+    hits.into_iter().map(|(_, f)| f).collect()
+}
+
+/// "Which board do I need?": the boards an entry runs on, as names.
+#[must_use]
+pub fn board_names(f: &Fun) -> String {
+    f.boards.iter().map(|b| b.name()).collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn ids_are_unique_and_every_board_has_something() {
+        let mut seen = HashSet::new();
+        for f in FUN {
+            assert!(seen.insert(f.id), "duplicate {}", f.id);
+            assert!(!f.boards.is_empty() && !f.categories.is_empty(), "{}", f.id);
+        }
+        for b in Board::ALL {
+            assert!(for_board(b).count() >= 2, "{b:?} has too few projects");
+        }
+    }
+
+    #[test]
+    fn sketches_are_named_after_their_folder_and_have_a_board_name() {
+        for f in FUN {
+            if let How::Sketch { name, files, wifi, .. } = f.how {
+                assert_eq!(files[0].path, format!("{name}/{name}.ino"));
+                assert!(files.iter().all(|s| s.path.starts_with(&format!("{name}/")) && !s.body.trim().is_empty()));
+                for b in f.boards {
+                    assert!(fqbn(*b, wifi).is_some(), "{} on {b:?}", f.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn downloads_are_pinned_and_cover_every_listed_board() {
+        for f in FUN {
+            match f.how {
+                How::Images(imgs) => {
+                    for i in imgs {
+                        assert_eq!(i.sha256.len(), 64, "{}", i.url);
+                        assert!(i.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+                        assert!(i.url.starts_with("https://") && i.size > 0);
+                        assert!(f.boards.contains(&i.board), "{} lists an image for a board it doesn't name", f.id);
+                        let want = if matches!(i.board, Board::Pico | Board::Pico2) { ImageKind::Uf2 } else { ImageKind::EspFull };
+                        assert_eq!(i.kind, want, "{}", i.url);
+                    }
+                    for b in f.boards {
+                        assert!(imgs.iter().any(|i| i.board == *b), "{} has no image for {b:?}", f.id);
+                    }
+                }
+                How::Source { repo, commit, envs, .. } => {
+                    assert!(repo.starts_with("https://github.com/") && commit.len() == 40);
+                    for b in f.boards {
+                        assert!(envs.iter().any(|e| e.board == *b), "{} has no build for {b:?}", f.id);
+                    }
+                }
+                _ => {}
+            }
+            assert!(!matches!(f.source, Source::Project { .. }) || !matches!(f.how, How::Sketch { .. }));
+        }
+    }
+
+    #[test]
+    fn a_board_only_sees_its_own_projects() {
+        for f in search(Some(Board::Pico), "", None) {
+            assert!(f.boards.contains(&Board::Pico), "{}", f.id);
+        }
+        assert!(search(Some(Board::Uno), "snake", None).iter().any(|f| f.id == "uno-snake"));
+        assert!(search(Some(Board::Pico), "snake", None).is_empty());
+    }
+
+    #[test]
+    fn searching_every_board_tells_you_which_board_you_need() {
+        let r = search(None, "led strip", None);
+        assert_eq!(r[0].id, "wled");
+        assert!(board_names(r[0]).contains("ESP32"));
+        let r = search(None, "game controller", None);
+        assert_eq!(r[0].id, "gp2040-ce");
+        assert_eq!(board_names(r[0]), Board::Pico.name());
+    }
+
+    #[test]
+    fn title_matches_rank_first_and_all_words_must_match() {
+        let r = search(None, "reaction", None);
+        assert!(r.len() >= 3);
+        assert!(r.iter().all(|f| f.title.to_lowercase().contains("reaction")));
+        assert!(search(None, "reaction zebra", None).is_empty());
+        assert!(search(None, "", Some(Category::Python)).iter().all(|f| f.categories.contains(&Category::Python)));
+    }
+
+    #[test]
+    fn pico_w_choice_is_asked_only_where_it_matters() {
+        let cp = find("circuitpython").unwrap();
+        assert_eq!(cp.variants(Board::Pico).len(), 2);
+        assert!(cp.variants(Board::Pico2).is_empty());
+        assert!(!find("flipper-songs").unwrap().replaces_program());
+        assert!(cp.replaces_program());
+    }
+}

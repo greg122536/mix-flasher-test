@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Mix Flasher's Pi helper: the Pi pretends to be a keyboard, a mouse and a USB drive for
+another computer, over the Pi's USB "OTG" port (Pi Zero 2 W: the port marked USB, not PWR;
+Pi 4 / Pi 5: the USB-C port).
+
+Run with sudo. Only images in the helper user's ~/fb-images folder can be shown to the other
+computer as a drive, so nothing else on the Pi can be exposed by mistake.
+
+  fb-helper setup            turn on the USB gadget mode at boot (then reboot once)
+  fb-helper up               create the keyboard, mouse and drive now
+  fb-helper status           JSON: connected?, drive file
+  fb-helper attach NAME      show ~/fb-images/NAME to the other computer as a USB drive
+  fb-helper detach           unplug the pretend drive
+  fb-helper key NAME [N]     press a key N times: F12, ENTER, ESC, DOWN, ctrl+alt+delete ...
+  fb-helper type TEXT        type text (US keyboard layout)
+  fb-helper mouse DX DY      move the mouse
+  fb-helper click [left|right]
+"""
+import json, os, pwd, stat, sys, time
+
+G = "/sys/kernel/config/usb_gadget/fbhelper"
+KEYBOARD = bytes.fromhex("05010906a101050719e029e715002501750195088102950175088103950575010508190129059102950175039103950675081500256505071900296581 00c0".replace(" ", ""))
+MOUSE = bytes.fromhex("05010902a1010901a100050919012903150025019503750181029501750581030501093009310938158125 7f750895038106c0c0".replace(" ", ""))
+
+MOD = {"ctrl": 0x01, "shift": 0x02, "alt": 0x04, "super": 0x08, "win": 0x08, "meta": 0x08}
+NAMED = {"ENTER": 0x28, "RETURN": 0x28, "ESC": 0x29, "ESCAPE": 0x29, "BACKSPACE": 0x2A, "TAB": 0x2B, "SPACE": 0x2C,
+         "DELETE": 0x4C, "DEL": 0x4C, "INSERT": 0x49, "HOME": 0x4A, "END": 0x4D, "PAGEUP": 0x4B, "PAGEDOWN": 0x4E,
+         "RIGHT": 0x4F, "LEFT": 0x50, "DOWN": 0x51, "UP": 0x52}
+for i in range(1, 13):
+    NAMED[f"F{i}"] = 0x39 + i
+PLAIN = {c: 0x04 + i for i, c in enumerate("abcdefghijklmnopqrstuvwxyz")}
+PLAIN.update({c: 0x1E + i for i, c in enumerate("123456789")})
+PLAIN.update({"0": 0x27, " ": 0x2C, "\n": 0x28, "\t": 0x2B, "-": 0x2D, "=": 0x2E, "[": 0x2F, "]": 0x30, "\\": 0x31,
+              ";": 0x33, "'": 0x34, "`": 0x35, ",": 0x36, ".": 0x37, "/": 0x38})
+SHIFTED = {c: PLAIN[p] for c, p in zip('!@#$%^&*()_+{}|:"~<>?', "1234567890-=[]\\;'`,./")}
+SHIFTED.update({c.upper(): PLAIN[c] for c in "abcdefghijklmnopqrstuvwxyz"})
+
+
+def char_report(c):
+    """The 8-byte keyboard report for one character, or None if it can't be typed."""
+    if c in PLAIN:
+        return bytes([0, 0, PLAIN[c], 0, 0, 0, 0, 0])
+    if c in SHIFTED:
+        return bytes([0x02, 0, SHIFTED[c], 0, 0, 0, 0, 0])
+    return None
+
+
+def combo_report(name):
+    """ctrl+alt+delete, shift+F10, F12, a ..."""
+    mods, key = 0, None
+    for part in name.split("+"):
+        p = part.strip()
+        if p.lower() in MOD:
+            mods |= MOD[p.lower()]
+        elif p.upper() in NAMED:
+            key = NAMED[p.upper()]
+        elif len(p) == 1 and p.lower() in PLAIN:
+            key = PLAIN[p.lower()]
+        else:
+            raise ValueError(f"unknown key: {p}")
+    return bytes([mods, 0, key or 0, 0, 0, 0, 0, 0])
+
+
+def images_dir():
+    user = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
+    return os.path.join(pwd.getpwnam(user).pw_dir, "fb-images")
+
+
+def open_image(name):
+    """Opens ~/fb-images/NAME safely and returns the open file descriptor.
+
+    This runs as root (through the sudo rule), so it must not be tricked into showing another
+    file or disk to the other computer: links are never followed, the file must be an ordinary
+    file owned by the helper's user, and the kernel is given this already-open file (through
+    /proc/self/fd), so swapping the file after the check changes nothing.
+    """
+    if "/" in name or name.startswith(".") or not name or "\0" in name:
+        raise ValueError("give the file name only, as it is in ~/fb-images")
+    user = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
+    owner = pwd.getpwnam(user).pw_uid
+    d = os.open(images_dir(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+    except OSError:
+        raise ValueError(f"{name} isn't in ~/fb-images (or is a link)")
+    finally:
+        os.close(d)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != owner:
+        os.close(fd)
+        raise ValueError(f"{name} must be an ordinary file of yours in ~/fb-images")
+    return fd
+
+
+def w(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def r(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def send(dev, report, release=True):
+    with open(dev, "wb", buffering=0) as f:
+        f.write(report)
+        if release:
+            f.write(bytes(len(report)))
+
+
+def up():
+    if os.path.isdir(G) and r(f"{G}/UDC"):
+        return
+    os.system("modprobe libcomposite")
+    os.makedirs(f"{G}/strings/0x409", exist_ok=True)
+    w(f"{G}/idVendor", "0x1d6b"); w(f"{G}/idProduct", "0x0104"); w(f"{G}/bcdDevice", "0x0100"); w(f"{G}/bcdUSB", "0x0200")
+    w(f"{G}/strings/0x409/manufacturer", "Mix Flasher"); w(f"{G}/strings/0x409/product", "Mix Flasher helper"); w(f"{G}/strings/0x409/serialnumber", "fbhelper1")
+    os.makedirs(f"{G}/configs/c.1/strings/0x409", exist_ok=True)
+    w(f"{G}/configs/c.1/strings/0x409/configuration", "keyboard, mouse, drive"); w(f"{G}/configs/c.1/MaxPower", "250")
+    for fn, proto, length, desc in (("hid.kbd", "1", "8", KEYBOARD), ("hid.mouse", "2", "4", MOUSE)):
+        d = f"{G}/functions/{fn}"
+        os.makedirs(d, exist_ok=True)
+        w(f"{d}/protocol", proto); w(f"{d}/subclass", "1"); w(f"{d}/report_length", length)
+        with open(f"{d}/report_desc", "wb") as f:
+            f.write(desc)
+    d = f"{G}/functions/mass_storage.drive"
+    os.makedirs(d, exist_ok=True)
+    w(f"{d}/stall", "1"); w(f"{d}/lun.0/removable", "1"); w(f"{d}/lun.0/ro", "1"); w(f"{d}/lun.0/cdrom", "0")
+    for fn in ("hid.kbd", "hid.mouse", "mass_storage.drive"):
+        link = f"{G}/configs/c.1/{fn}"
+        if not os.path.exists(link):
+            os.symlink(f"{G}/functions/{fn}", link)
+    udcs = os.listdir("/sys/class/udc")
+    if not udcs:
+        raise RuntimeError("this Pi has no USB gadget port turned on: run 'sudo fb-helper setup' and reboot")
+    w(f"{G}/UDC", udcs[0])
+
+
+def hid(kind):
+    """/dev/hidgN for the keyboard (0) or mouse (1)."""
+    return "/dev/hidg0" if kind == "kbd" else "/dev/hidg1"
+
+
+def setup():
+    cfg = "/boot/firmware/config.txt" if os.path.exists("/boot/firmware/config.txt") else "/boot/config.txt"
+    text = r(cfg)
+    if "dtoverlay=dwc2" not in text:
+        with open(cfg, "a") as f:
+            f.write("\n# Mix Flasher helper: USB gadget mode\n[all]\ndtoverlay=dwc2,dr_mode=peripheral\n")
+    w("/etc/modules-load.d/fb-helper.conf", "dwc2\nlibcomposite\n")
+    w("/etc/systemd/system/fb-helper.service",
+      "[Unit]\nDescription=Mix Flasher helper (USB keyboard, mouse and drive)\nAfter=sys-kernel-config.mount\n\n"
+      "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/bin/fb-helper up\n\n[Install]\nWantedBy=multi-user.target\n")
+    os.system("systemctl daemon-reload && systemctl enable fb-helper.service >/dev/null 2>&1")
+    os.makedirs(images_dir(), exist_ok=True)
+    user = os.environ.get("SUDO_USER")
+    if user:
+        pw = pwd.getpwnam(user)
+        os.chown(images_dir(), pw.pw_uid, pw.pw_gid)
+    print("READY: reboot the Pi once (sudo reboot), then plug its USB data port into the other computer.")
+
+
+def status():
+    udc = r(f"{G}/UDC")
+    state = r(f"/sys/class/udc/{udc}/state", "not set up") if udc else "not set up"
+    print(json.dumps({"gadget": bool(udc), "connected": state == "configured", "state": state,
+                      "drive": os.path.basename(r(f"{G}/functions/mass_storage.drive/lun.0/file")),
+                      "images": sorted(f for f in os.listdir(images_dir()) if not f.startswith(".") and not f.endswith(".part")) if os.path.isdir(images_dir()) else []}))
+
+
+def main(a):
+    if not a:
+        print(__doc__); return 0
+    cmd, rest = a[0], a[1:]
+    if cmd == "setup":
+        setup()
+    elif cmd == "up":
+        up()
+    elif cmd == "status":
+        status()
+    elif cmd == "attach":
+        fd = open_image(rest[0])
+        try:
+            lun = f"{G}/functions/mass_storage.drive/lun.0"
+            w(f"{lun}/forced_eject", "1") if os.path.exists(f"{lun}/forced_eject") else None
+            # The kernel opens the very file checked above, whatever happens to the name now.
+            w(f"{lun}/file", f"/proc/self/fd/{fd}")
+        finally:
+            os.close(fd)
+        print(f"ATTACHED {rest[0]}")
+    elif cmd == "detach":
+        lun = f"{G}/functions/mass_storage.drive/lun.0"
+        w(f"{lun}/forced_eject", "1") if os.path.exists(f"{lun}/forced_eject") else w(f"{lun}/file", "")
+        print("DETACHED")
+    elif cmd == "key":
+        report = combo_report(rest[0])
+        n = max(1, min(int(rest[1]) if len(rest) > 1 else 1, 200))
+        for _ in range(n):
+            send(hid("kbd"), report)
+            time.sleep(0.15 if n > 1 else 0.02)
+    elif cmd == "type":
+        text = " ".join(rest)
+        for c in text:
+            rep = char_report(c)
+            if rep is None:
+                raise ValueError(f"can't type {c!r} (US keyboard letters, digits and symbols only)")
+            send(hid("kbd"), rep)
+            time.sleep(0.01)
+    elif cmd == "mouse":
+        dx, dy = (max(-127, min(127, int(v))) for v in rest[:2])
+        send(hid("mouse"), bytes([0, dx & 0xFF, dy & 0xFF, 0]), release=False)
+    elif cmd == "click":
+        b = {"left": 1, "right": 2, "middle": 4}[rest[0] if rest else "left"]
+        send(hid("mouse"), bytes([b, 0, 0, 0]), release=False)
+        send(hid("mouse"), bytes(4), release=False)
+    else:
+        print(__doc__); return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, RuntimeError, OSError, IndexError, KeyError) as e:
+        print(f"ERROR: {e}")
+        sys.exit(1)

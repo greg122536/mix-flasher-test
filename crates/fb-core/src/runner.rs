@@ -1,0 +1,641 @@
+//! Carries out the steps from `install::plan`, one after another.
+//!
+//! Everything the computer can do happens here without asking. It only stops for the person
+//! when a step needs their hands (`Host::hands`) or would change this computer by installing a
+//! tool (`Host::confirm`, then the system's own password prompt through pkexec).
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::connect::{self, Board, Highlight};
+use crate::deps;
+use crate::install::{self, Op, Until};
+
+/// What the runner needs from the app (or from a test).
+pub trait Host {
+    /// A line of progress or tool output.
+    fn say(&mut self, line: &str);
+    /// Step `index` of `total` is starting.
+    fn step(&mut self, index: usize, total: usize, text: &str);
+    /// Shows a hands-on step and waits until it is done (`until` turns true or Done is pressed).
+    /// False: the person cancelled.
+    fn hands(&mut self, text: &str, highlight: Highlight, until: Until) -> bool;
+    /// Asks yes or no.
+    fn confirm(&mut self, question: &str) -> bool;
+    /// The board's serial port, when the plug-in guide says it's ready.
+    fn port(&self) -> Option<String>;
+    fn cancelled(&self) -> bool;
+    /// Runs a program, passing each output line to `say`. Returns the exit code and the output.
+    fn exec(&mut self, program: &str, args: &[String], cwd: Option<&Path>) -> io::Result<(i32, String)>;
+    /// True if `until` is already met.
+    fn met(&self, until: Until) -> bool {
+        match until {
+            Until::BoardReady => self.port().is_some(),
+            Until::PicoDrive => find_drive(&["RPI-RP2", "RP2350"]).is_some(),
+            Until::CircuitPyDrive => find_drive(&["CIRCUITPY"]).is_some(),
+            Until::Clicked => false,
+        }
+    }
+    /// True if a program is installed.
+    fn has(&self, bin: &str) -> bool {
+        deps::on_path(bin)
+    }
+}
+
+/// Runs a program and streams its output, stdout and stderr together.
+pub fn exec_streaming(program: &str, args: &[String], cwd: Option<&Path>, mut line: impl FnMut(&str)) -> io::Result<(i32, String)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    let mut child = cmd.spawn()?;
+    let (tx, rx) = mpsc::channel::<String>();
+    let mut readers = Vec::new();
+    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+        let tx = tx.clone();
+        readers.push(thread::spawn(move || {
+            // esptool and pio redraw progress with \r: split on both.
+            let mut buf = Vec::new();
+            for byte in BufReader::new(pipe).bytes().map_while(Result::ok) {
+                if byte == b'\n' || byte == b'\r' {
+                    if !buf.is_empty() {
+                        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                        buf.clear();
+                    }
+                } else {
+                    buf.push(byte);
+                }
+            }
+            if !buf.is_empty() {
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }));
+    }
+    drop(tx);
+    let mut all = String::new();
+    for l in rx {
+        line(&l);
+        all.push_str(&l);
+        all.push('\n');
+    }
+    for r in readers {
+        let _ = r.join();
+    }
+    let status = child.wait()?;
+    Ok((status.code().unwrap_or(-1), all))
+}
+
+/// The mount point of a drive with one of these labels, mounting it with udisksctl if the
+/// desktop hasn't already.
+#[must_use]
+pub fn find_drive(labels: &[&str]) -> Option<PathBuf> {
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    for line in mounts.lines() {
+        let mp = line.split_whitespace().nth(1).unwrap_or("").replace("\\040", " ");
+        let base = Path::new(&mp).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if labels.iter().any(|l| base == *l || base.starts_with(&format!("{l}1"))) {
+            return Some(PathBuf::from(mp));
+        }
+    }
+    for l in labels {
+        let dev = Path::new("/dev/disk/by-label").join(l);
+        if dev.exists() {
+            let out = Command::new("udisksctl").args(["mount", "--no-user-interaction", "-b"]).arg(&dev).output().ok()?;
+            // "Mounted /dev/sdb1 at /run/media/me/RPI-RP2"
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(at) = text.split(" at ").nth(1) {
+                return Some(PathBuf::from(at.trim().trim_end_matches('.')));
+            }
+        }
+    }
+    None
+}
+
+/// Copies a file onto a drive and makes sure it reached the device before returning.
+pub fn copy_to_drive(file: &Path, mount: &Path, name: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_string());
+    // The name goes onto the board's drive: a plain file name only.
+    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\0') {
+        return Err(bad("the file name isn't plain"));
+    }
+    // What's copied may come from a project nobody checked: never follow a link (it could point
+    // at your own files), only an ordinary file, and not too big for a board.
+    let mut src = fs::OpenOptions::new().read(true).custom_flags(libc_o_nofollow()).open(file)?;
+    let meta = src.metadata()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+        return Err(bad("it isn't an ordinary file of a sensible size"));
+    }
+    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    io::Read::read_to_end(&mut src, &mut data)?;
+    // A Pico only takes UF2 files: each 512-byte block starts with the UF2 marks.
+    if name.ends_with(".uf2") && (data.is_empty() || data.len() % 512 != 0 || data.chunks(512).any(|b| b[..8] != [0x55, 0x46, 0x32, 0x0A, 0x57, 0x51, 0x5D, 0x9E])) {
+        return Err(bad("it isn't a UF2 firmware file"));
+    }
+    let dest = mount.join(name);
+    let mut f = fs::File::create(&dest)?;
+    f.write_all(&data)?;
+    // A Pico restarts as soon as the last block lands, so the sync can fail: that's success.
+    let _ = f.sync_all();
+    Ok(())
+}
+
+/// `O_NOFOLLOW` on Linux (all the architectures Mix Flasher builds for).
+const fn libc_o_nofollow() -> i32 {
+    0o400_000
+}
+
+fn fail(board: Board, what: &str, output: &str) -> String {
+    let hint = output.lines().rev().take(40).find_map(|l| connect::hint_for_output(board, l)).map(|h| h.text);
+    match hint {
+        Some(h) => format!("{what} didn't work. {h}"),
+        None => {
+            let last: Vec<&str> = output.lines().rev().take(3).collect();
+            format!("{what} didn't work. Last message: {}", last.into_iter().rev().collect::<Vec<_>>().join(" / "))
+        }
+    }
+}
+
+fn ensure_tools(host: &mut dyn Host, names: &[&str]) -> Result<(), String> {
+    let missing: Vec<&'static deps::Tool> = deps::TOOLS
+        .iter()
+        .filter(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t.name)))
+        .filter(|t| !t.bins.iter().any(|b| host.has(b)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list = missing.iter().map(|t| t.name).collect::<Vec<_>>().join(", ");
+    if !host.confirm(&format!("Mix Flasher needs {list} for this, and it isn't installed. Install it now? Your password will be asked by the system.")) {
+        return Err(format!("Stopped: {list} is needed."));
+    }
+    for (line, words) in install_argv(&missing)? {
+        let (prog, args) = words.split_first().ok_or("empty install command")?;
+        host.say(&format!("$ {line}"));
+        let (code, out) = host.exec(prog, args, None).map_err(|e| format!("Couldn't start the installer: {e}"))?;
+        if code != 0 {
+            return Err(format!("Installing {list} didn't work: {}", out.lines().last().unwrap_or("")));
+        }
+    }
+    Ok(())
+}
+
+/// The commands that install `missing` on this system, each as the line shown to people and the
+/// words to run: `sudo` becomes `pkexec` (the system's own password window) and the package
+/// manager is told not to ask again, since the person already said yes in the app.
+pub fn install_argv(missing: &[&'static deps::Tool]) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut out = Vec::new();
+    for line in deps::install_commands(deps::family(), missing) {
+        if line.starts_with('#') || line.starts_with("Install with") {
+            return Err(format!("Mix Flasher can't install this on your system automatically: {}", line.trim_start_matches("# ")));
+        }
+        let mut words: Vec<String> = line.split_whitespace().map(String::from).collect();
+        if words.first().is_some_and(|w| w == "sudo") {
+            words[0] = "pkexec".into();
+        }
+        if words.iter().any(|w| w == "pacman" || w == "apt" || w == "dnf" || w == "zypper") {
+            words.push(if words.iter().any(|w| w == "pacman") { "--noconfirm".into() } else { "-y".into() });
+        }
+        out.push((line, words));
+    }
+    Ok(out)
+}
+
+/// Installs every missing tool in `missing`, passing output lines to `say`.
+pub fn install_tools(missing: &[&'static deps::Tool], mut say: impl FnMut(&str)) -> Result<(), String> {
+    for (line, words) in install_argv(missing)? {
+        let (prog, args) = words.split_first().ok_or("empty install command")?;
+        say(&format!("$ {line}"));
+        let (code, out) = exec_streaming(prog, args, None, &mut say).map_err(|e| format!("Couldn't start the installer: {e}"))?;
+        if code != 0 {
+            return Err(format!("Installing didn't work: {}", out.lines().last().unwrap_or("")));
+        }
+    }
+    Ok(())
+}
+
+/// Runs every step. Ok(()) when the board has everything on it.
+pub fn run(board: Board, ops: &[Op], host: &mut dyn Host) -> Result<(), String> {
+    let total = ops.len();
+    for (i, op) in ops.iter().enumerate() {
+        if host.cancelled() {
+            return Err("Stopped.".into());
+        }
+        host.step(i, total, &install::describe(op));
+        match op {
+            Op::Hands { text, highlight, until } => {
+                if !host.met(*until) && !host.hands(text, *highlight, *until) {
+                    return Err("Stopped.".into());
+                }
+            }
+            Op::NeedTools(names) => ensure_tools(host, names)?,
+            Op::Run { what, program, args, cwd } => {
+                // A second write of the same project: the source is already here.
+                if program == "git" && args.first().is_some_and(|a| a == "clone") && args.last().is_some_and(|d| Path::new(d).join(".git").exists()) {
+                    host.say("Already fetched.");
+                    continue;
+                }
+                let port = host.port();
+                let needs_port = args.iter().any(|a| a.contains("{port}"));
+                let args = match (&port, needs_port) {
+                    (Some(p), _) => install::with_port(args, p),
+                    (None, false) => args.clone(),
+                    (None, true) => return Err("The board isn't plugged in (or isn't ready). Plug it in and press Write again.".into()),
+                };
+                if let Some(parent) = args.last().map(PathBuf::from).and_then(|p| p.parent().map(Path::to_path_buf)) {
+                    if args.iter().any(|a| a == "read_flash") {
+                        fs::create_dir_all(&parent).map_err(|e| format!("Couldn't make the backup folder: {e}"))?;
+                    }
+                }
+                let program = resolve(host, program);
+                let (code, out) = host.exec(&program, &args, cwd.as_deref()).map_err(|e| format!("Couldn't start {program}: {e}"))?;
+                if code != 0 {
+                    return Err(fail(board, what, &out));
+                }
+            }
+            Op::Download { what, url, sha256, size, to } => download(host, what, url, sha256.as_deref(), *size, to)?,
+            Op::WriteFiles { dir, files } => {
+                for (rel, body) in files {
+                    if rel.contains("..") || rel.starts_with('/') {
+                        return Err(format!("Refused a file path that leaves its folder: {rel}"));
+                    }
+                    let p = dir.join(rel);
+                    if let Some(parent) = p.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::write(&p, body).map_err(|e| format!("Couldn't write {}: {e}", p.display()))?;
+                }
+            }
+            Op::CheckCommit { dir, commit } => {
+                let (code, out) = host.exec("git", &["-C".into(), dir.display().to_string(), "rev-parse".into(), "HEAD".into()], None).map_err(|e| e.to_string())?;
+                if code != 0 || out.trim() != commit {
+                    return Err(format!("The fetched source isn't the version Mix Flasher checked (expected {commit}, got {}). Nothing was written.", out.trim()));
+                }
+            }
+            Op::PickBuild { choices, dir } => {
+                let port = host.port().ok_or("The board isn't plugged in.")?;
+                let mut flash = None;
+                if choices.len() > 1 {
+                    let chip = board.esptool_arg().unwrap_or_else(|| "auto".into());
+                    let (_, out) = host
+                        .exec(&resolve(host, "esptool"), &["--chip".into(), chip, "--port".into(), port.clone(), "flash_id".into()], None)
+                        .map_err(|e| e.to_string())?;
+                    flash = install::parse_flash_size(&out);
+                    host.say(&format!("Your board has {} of flash.", flash.map_or("an unknown amount".into(), |m| format!("{m} MB"))));
+                }
+                let env = install::pick_build(choices, flash).ok_or("Couldn't tell how much flash the board has, so Mix Flasher can't pick the right build.")?;
+                let args: Vec<String> = ["run", "-d", &dir.display().to_string(), "-e", &env, "-t", "upload", "--upload-port", &port].iter().map(|s| (*s).to_string()).collect();
+                let (code, out) = host.exec("pio", &args, None).map_err(|e| format!("Couldn't start PlatformIO: {e}"))?;
+                if code != 0 {
+                    return Err(fail(board, "Building and writing", &out));
+                }
+            }
+            Op::CopyUf2 { file } => {
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "firmware.uf2".into());
+                let mount = wait_for(host, &["RPI-RP2", "RP2350"], Duration::from_secs(20)).ok_or("The Pico's BOOTSEL drive didn't appear.")?;
+                copy_to_drive(file, &mount, &name).map_err(|e| format!("Copying to the Pico didn't work: {e}"))?;
+                host.say("Copied. The Pico restarts by itself.");
+            }
+            Op::CopyToCircuitPy { file, name } => {
+                let mount = wait_for(host, &["CIRCUITPY"], Duration::from_secs(20)).ok_or("The CIRCUITPY drive didn't appear.")?;
+                let dest = mount.join(name);
+                if dest.exists() {
+                    let keep = install::Dirs::standard().backups.join(format!("CIRCUITPY-{name}.before"));
+                    let _ = fs::create_dir_all(keep.parent().unwrap_or(Path::new(".")));
+                    let _ = fs::copy(&dest, &keep);
+                    host.say(&format!("Kept the old {name} in {}", keep.display()));
+                }
+                copy_to_drive(file, &mount, name).map_err(|e| format!("Copying didn't work: {e}"))?;
+            }
+            Op::FlipperFiles { files } => {
+                let port = host.port().ok_or("The Flipper isn't plugged in.")?;
+                crate::flipper::write_files(&port, files, &mut |l| host.say(l))?;
+            }
+            Op::Trust { text } => {
+                if !host.confirm(text) {
+                    return Err("Stopped.".into());
+                }
+            }
+            Op::ContainerBuild { dir, env } => container_build(board, host, dir, env)?,
+            Op::OnlineSketch { dir, board } => {
+                let dir = if dir.is_file() { loose_sketch(dir)? } else { dir.clone() };
+                let ops = install::sketch_dir_ops(*board, &dir, &install::Dirs::standard())?;
+                run(*board, &ops, host)?;
+            }
+            Op::FlipperFileFrom { file, dest } => {
+                let port = host.port().ok_or("The Flipper isn't plugged in.")?;
+                let body = fs::read(file).map_err(|e| format!("Couldn't read {}: {e}", file.display()))?;
+                crate::flipper::write_files(&port, &[(dest.clone(), body)], &mut |l| host.say(l))?;
+            }
+            Op::CheckEspImage { file, board } => {
+                let bytes = fs::read(file).map_err(|e| format!("Couldn't read the firmware: {e}"))?;
+                install::check_esp_image(&bytes, *board)?;
+            }
+        }
+    }
+    host.say("All done.");
+    Ok(())
+}
+
+/// Copies a loose `.ino` (and the .h/.c/.cpp files beside it) into a folder named after it,
+/// which is what the Arduino tools need.
+fn loose_sketch(ino: &Path) -> Result<PathBuf, String> {
+    let stem = ino.file_stem().map(|s| install::safe_name(&s.to_string_lossy())).ok_or("That sketch has no name.")?;
+    let from = ino.parent().ok_or("That sketch has no folder.")?;
+    let to = from.join(".mix-flasher-sketch").join(&stem);
+    let _ = fs::remove_dir_all(&to);
+    fs::create_dir_all(&to).map_err(|e| format!("Couldn't make {}: {e}", to.display()))?;
+    fs::copy(ino, to.join(format!("{stem}.ino"))).map_err(|e| format!("Couldn't copy the sketch: {e}"))?;
+    for e in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+        let p = e.path();
+        if p.is_file() && p.extension().is_some_and(|x| x == "h" || x == "c" || x == "cpp" || x == "hpp") {
+            if let Some(n) = p.file_name() {
+                fs::copy(&p, to.join(n)).map_err(|e| format!("Couldn't copy {}: {e}", p.display()))?;
+            }
+        }
+    }
+    Ok(to)
+}
+
+/// Some systems install esptool as esptool.py.
+fn resolve(host: &dyn Host, program: &str) -> String {
+    if program == "esptool" && !host.has("esptool") && host.has("esptool.py") {
+        "esptool.py".into()
+    } else {
+        program.to_string()
+    }
+}
+
+/// A cache name of plain characters, one per project folder.
+fn cache_name(dir: &Path) -> String {
+    let full = crate::bios::sha256_hex(dir.display().to_string().as_bytes());
+    full[..16].to_string()
+}
+
+/// A port path is passed into the container: keep it to plain characters.
+fn plain(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
+}
+
+/// Builds a found PlatformIO project in a throwaway container (it can run its own scripts, so
+/// it never runs on this computer directly). ESP32 and Uno boards are written from inside the
+/// container through their serial port only; a Pico's .uf2 is copied out and written here.
+fn container_build(board: Board, host: &mut dyn Host, dir: &Path, env: &str) -> Result<(), String> {
+    let engine = if host.has("podman") { "podman" } else { "docker" };
+    if !plain(env) {
+        return Err("That build name has unusual characters, so Mix Flasher won't use it.".into());
+    }
+    let pico = matches!(board, Board::Pico | Board::Pico2);
+    // The project can run its own build scripts, so the box gets nothing it doesn't need:
+    // no extra powers, no privilege changes, limited processes and memory, and its own tool
+    // cache, so one project can't tamper with the tools another project is built with.
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "--rm".into(),
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
+        "--pids-limit=512".into(),
+        "--memory=4g".into(),
+    ];
+    let target = if pico {
+        String::new()
+    } else {
+        let port = host.port().ok_or("The board isn't plugged in.")?;
+        if !plain(&port) {
+            return Err("The board's port name looks wrong.".into());
+        }
+        args.extend(["--device".into(), port.clone()]);
+        if engine == "podman" {
+            args.extend(["--group-add".into(), "keep-groups".into()]);
+        }
+        format!(" -t upload --upload-port {port}")
+    };
+    args.extend([
+        "-v".into(),
+        format!("{}:/src:Z", dir.display()),
+        "-v".into(),
+        format!("mix-flasher-pio-{}:/root/.platformio", cache_name(dir)),
+        "docker.io/library/python:3.12-slim".into(),
+        "sh".into(),
+        "-c".into(),
+        format!("pip install -q platformio==6.1.18 && pio run -d /src -e {env}{target}"),
+    ]);
+    let (code, out) = host.exec(engine, &args, None).map_err(|e| format!("Couldn't start {engine}: {e}"))?;
+    if code != 0 {
+        return Err(fail(board, "Building and writing", &out));
+    }
+    if pico {
+        let uf2 = dir.join(".pio/build").join(env).join("firmware.uf2");
+        let ops = [install::bootsel(board), Op::CopyUf2 { file: uf2 }];
+        run(board, &ops, host)?;
+    }
+    Ok(())
+}
+
+fn wait_for(host: &dyn Host, labels: &[&str], max: Duration) -> Option<PathBuf> {
+    let start = Instant::now();
+    loop {
+        if let Some(m) = find_drive(labels) {
+            return Some(m);
+        }
+        if start.elapsed() > max || host.cancelled() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn download(host: &mut dyn Host, what: &str, url: &str, sha: Option<&str>, size: Option<u64>, to: &Path) -> Result<(), String> {
+    let good = |p: &Path| -> bool {
+        let size_ok = size.is_none_or(|s| fs::metadata(p).map(|m| m.len() == s).unwrap_or(false));
+        size_ok && sha.is_none_or(|h| install::sha256_file(p).map(|got| got == h).unwrap_or(false))
+    };
+    if to.exists() && good(to) {
+        host.say("Already downloaded and checked.");
+        return Ok(());
+    }
+    if !url.starts_with("https://") {
+        return Err("Only https downloads are allowed.".into());
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let part = to.with_extension("part");
+    let args: Vec<String> = ["-fL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-o", &part.display().to_string(), url].iter().map(|s| (*s).to_string()).collect();
+    let (code, out) = host.exec("curl", &args, None).map_err(|e| format!("Couldn't start curl: {e}"))?;
+    if code != 0 {
+        let _ = fs::remove_file(&part);
+        return Err(format!("{what} didn't work: {}", out.lines().last().unwrap_or("no answer")));
+    }
+    if !good(&part) {
+        let got = install::sha256_file(&part).unwrap_or_default();
+        let _ = fs::remove_file(&part);
+        return Err(format!("The download doesn't match the checked version (SHA-256 {got}). It was deleted and nothing was written."));
+    }
+    fs::rename(&part, to).map_err(|e| e.to_string())?;
+    host.say("Downloaded and checked.");
+    Ok(())
+}
+
+/// Reads a serial port line by line (used for "watch the board" after writing).
+pub fn read_lines(port: &str, secs: u64, mut line: impl FnMut(&str)) -> io::Result<()> {
+    let _ = Command::new("stty").args(["-F", port, "115200", "raw", "-echo", "min", "0", "time", "2"]).status();
+    let f = fs::File::open(port)?;
+    let mut r = BufReader::new(f);
+    let start = Instant::now();
+    let mut buf = String::new();
+    while start.elapsed().as_secs() < secs {
+        buf.clear();
+        if r.read_line(&mut buf)? > 0 {
+            line(buf.trim_end());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::install::{Dirs, Item, Queue};
+
+    /// A host that records what happened and pretends tools work.
+    struct Fake {
+        log: Vec<String>,
+        port: Option<String>,
+        hands_answer: bool,
+        confirm_answer: bool,
+        exit: i32,
+        tools: bool,
+    }
+
+    impl Host for Fake {
+        fn say(&mut self, line: &str) {
+            self.log.push(format!("say {line}"));
+        }
+        fn step(&mut self, _: usize, _: usize, text: &str) {
+            self.log.push(format!("step {text}"));
+        }
+        fn hands(&mut self, text: &str, _: Highlight, _: Until) -> bool {
+            self.log.push(format!("hands {text}"));
+            self.port = Some("/dev/ttyACM0".into());
+            self.hands_answer
+        }
+        fn confirm(&mut self, q: &str) -> bool {
+            self.log.push(format!("confirm {q}"));
+            self.confirm_answer
+        }
+        fn port(&self) -> Option<String> {
+            self.port.clone()
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn exec(&mut self, program: &str, args: &[String], _: Option<&Path>) -> io::Result<(i32, String)> {
+            self.log.push(format!("exec {program} {}", args.join(" ")));
+            Ok((self.exit, "Hard resetting via RTS pin...\n".into()))
+        }
+        fn has(&self, _: &str) -> bool {
+            self.tools
+        }
+    }
+
+    fn fake() -> Fake {
+        Fake { log: vec![], port: None, hands_answer: true, confirm_answer: true, exit: 0, tools: true }
+    }
+
+    fn tmp() -> Dirs {
+        let d = std::env::temp_dir().join(format!("fb-run-{}", std::process::id()));
+        Dirs { cache: d.join("c"), work: d.join("w"), backups: d.join("b") }
+    }
+
+    fn uno_plan() -> Vec<Op> {
+        let mut q = Queue::default();
+        q.add(Board::Uno, Item::Catalog { id: "uno-dice", variant: None }).unwrap();
+        install::plan(Board::Uno, &q, &tmp(), "t").unwrap()
+    }
+
+    #[test]
+    fn asks_for_hands_only_when_needed_then_does_the_rest_alone() {
+        let mut h = fake();
+        run(Board::Uno, &uno_plan(), &mut h).unwrap();
+        assert_eq!(h.log.iter().filter(|l| l.starts_with("hands")).count(), 1);
+        assert!(!h.log.iter().any(|l| l.starts_with("confirm")), "nothing to install, so nothing to ask");
+        assert!(h.log.iter().any(|l| l == "exec arduino-cli core install arduino:avr"));
+        assert!(h.log.iter().any(|l| l.starts_with("exec arduino-cli upload") && l.contains("-p /dev/ttyACM0")));
+        // Already plugged in: no hands-on step at all.
+        let mut h = fake();
+        h.port = Some("/dev/ttyUSB0".into());
+        run(Board::Uno, &uno_plan(), &mut h).unwrap();
+        assert!(!h.log.iter().any(|l| l.starts_with("hands")));
+    }
+
+    #[test]
+    fn missing_tools_are_asked_about_once_and_declining_stops_safely() {
+        let mut h = fake();
+        h.tools = false;
+        h.confirm_answer = false;
+        h.port = Some("/dev/ttyUSB0".into());
+        let e = run(Board::Uno, &uno_plan(), &mut h).unwrap_err();
+        assert!(e.contains("arduino-cli is needed"));
+        assert!(!h.log.iter().any(|l| l.starts_with("exec")), "nothing runs after a no");
+    }
+
+    #[test]
+    fn a_failed_upload_says_why_in_plain_words() {
+        let mut h = fake();
+        h.port = Some("/dev/ttyUSB0".into());
+        h.exit = 1;
+        let e = run(Board::Uno, &uno_plan(), &mut h).unwrap_err();
+        assert!(e.contains("didn't work"));
+    }
+
+    #[test]
+    fn cancelling_a_hands_step_stops_everything() {
+        let mut h = fake();
+        h.hands_answer = false;
+        assert_eq!(run(Board::Uno, &uno_plan(), &mut h).unwrap_err(), "Stopped.");
+        assert!(!h.log.iter().any(|l| l.starts_with("exec")));
+    }
+
+    #[test]
+    fn a_wrong_download_is_deleted_and_nothing_is_written() {
+        let d = tmp();
+        fs::create_dir_all(&d.cache).unwrap();
+        let to = d.cache.join("x.uf2");
+        // curl "succeeds" but writes nothing at the .part path, so the check fails.
+        let mut h = fake();
+        let e = download(&mut h, "Downloading", "https://example.invalid/x.uf2", Some(&"0".repeat(64)), Some(10), &to).unwrap_err();
+        assert!(e.contains("doesn't match"));
+        assert!(!to.exists());
+        assert!(download(&mut h, "Downloading", "http://example.invalid/x", None, None, &to).unwrap_err().contains("https"));
+    }
+
+    #[test]
+    fn real_programs_stream_their_output() {
+        let mut lines = vec![];
+        let (code, all) = exec_streaming("sh", &["-c".into(), "echo one; echo two >&2; printf 'a\\rb\\n'; exit 3".into()], None, |l| lines.push(l.to_string())).unwrap();
+        assert_eq!(code, 3);
+        assert!(lines.contains(&"one".to_string()) && lines.contains(&"two".to_string()) && lines.contains(&"b".to_string()));
+        assert!(all.contains("one"));
+    }
+
+    #[test]
+    fn a_loose_sketch_gets_its_own_folder() {
+        let d = std::env::temp_dir().join(format!("fb-loose-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("my sketch.ino"), "void setup(){}").unwrap();
+        fs::write(d.join("pins.h"), "#define A 1").unwrap();
+        fs::write(d.join("other.ino"), "").unwrap();
+        let to = super::loose_sketch(&d.join("my sketch.ino")).unwrap();
+        let name = to.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(to.join(format!("{name}.ino")).is_file() && to.join("pins.h").is_file());
+        assert!(!to.join("other.ino").exists(), "other sketches stay out");
+        fs::remove_dir_all(&d).unwrap();
+    }
+}

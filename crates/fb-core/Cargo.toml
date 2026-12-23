@@ -1,0 +1,10 @@
+[package]
+name = "fb-core"
+version.workspace = true
+edition.workspace = true
+description = "Device detection, safe disk listing and tool checks for Mix Flasher (Linux only)"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+font8x8 = { version = "0.3", default-features = false }

@@ -1,0 +1,10 @@
+[package]
+name = "mix-flasher"
+version.workspace = true
+edition.workspace = true
+description = "Flash coreboot, Libreboot or Heads with a CH341A, and program ESP32, Pico and Raspberry Pi boards (Linux only)"
+
+[dependencies]
+fb-core = { path = "../fb-core" }
+gtk = { version = "0.9", package = "gtk4", features = ["v4_14"] }
+adw = { version = "0.7", package = "libadwaita", features = ["v1_5"] }

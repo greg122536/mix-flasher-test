@@ -1,0 +1,32 @@
+# Arch / CachyOS package for Mix Flasher. Build it from a checkout of this repository:
+#   cd packaging/arch && makepkg -si
+pkgname=mix-flasher
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Flash a BIOS with a CH341A, put projects on ESP32, Pico, Uno and Flipper, and install systems on other computers"
+arch=('x86_64' 'aarch64')
+license=('custom')
+depends=('gtk4' 'libadwaita')
+makedepends=('cargo')
+optdepends=('flashrom: read and write BIOS chips (flashprog also works)'
+            'github-cli: My GitHub page'
+            'libisoburn: hands-off Ubuntu install (xorriso)'
+            'openssh: Raspberry Pi helper and installing on servers'
+            'arduino-cli: Uno and other Arduino boards'
+            'podman: build firmware in a sealed container'
+            'esptool: flash ESP32 boards'
+            'picotool: Raspberry Pi Pico'
+            'python-pipx: install mpremote and other Python board tools')
+source=()
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --locked -p mix-flasher
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/mix-flasher "$pkgdir/usr/bin/mix-flasher"
+  install -Dm644 packaging/udev/60-mix-flasher.rules "$pkgdir/usr/lib/udev/rules.d/60-mix-flasher.rules"
+  install -Dm644 packaging/mix-flasher.desktop "$pkgdir/usr/share/applications/io.github.greg122536.MixFlasher.desktop"
+}

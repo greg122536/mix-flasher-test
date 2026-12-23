@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mix Flasher
+Comment=Flash coreboot, Libreboot or Heads, and program ESP32, Pico and Raspberry Pi boards
+Exec=mix-flasher
+Icon=media-flash
+Categories=Development;Electronics;System;
+Terminal=false

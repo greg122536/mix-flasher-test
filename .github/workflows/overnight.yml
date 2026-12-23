@@ -1,0 +1,173 @@
+# The overnight test: about 8 hours of chained jobs, started once (push the overnight-test
+# branch, or press "Run workflow" on the Actions tab). Each job stays under GitHub's 6 hour cap.
+#
+#   checks (build, lint, tests, live download check) ─┬─ sketches (every project compiles)
+#                                                      ├─ pi-arm64 (whole app built and tested on arm64)
+#                                                      └─ stress-1 (3.5 h) ── stress-2 (3.5 h)
+#   then a summary of everything.
+name: Overnight test
+
+on:
+  workflow_dispatch:
+    inputs:
+      stress_hours:
+        description: Hours for each of the two stress rounds (max 5)
+        default: "3.5"
+  push:
+    branches: [main, overnight-test]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overnight
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  STRESS_HOURS: ${{ github.event.inputs.stress_hours || '3.5' }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Libraries
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xorriso gpgv
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+      - name: Live check that every system in "Install a system" still downloads
+        run: cargo test --locked -p fb-core -- --ignored live_catalogue_resolves --nocapture
+      - name: Release build
+        run: cargo build --locked --release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mix-flasher-x86_64
+          path: target/release/mix-flasher
+          retention-days: 14
+
+  sketches:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Arduino tools (pinned release, checked against its known checksum)
+        run: |
+          curl -fsSL -o ac.tgz https://github.com/arduino/arduino-cli/releases/download/v1.6.1/arduino-cli_1.6.1_Linux_64bit.tar.gz
+          echo "dfc19ec8da960ac5ab8b527a8964ce1ba9252b29bf025971c496efc3294f24c4  ac.tgz" | sha256sum -c -
+          mkdir -p "$HOME/bin" && tar -xzf ac.tgz -C "$HOME/bin" arduino-cli && rm ac.tgz
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+      - name: Boards and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://espressif.github.io/arduino-esp32/package_esp32_index.json \
+            https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr esp32:esp32 rp2040:rp2040
+          arduino-cli lib install IRremote LedControl LiquidCrystal MFRC522 Servo SimpleDHT
+      - name: Compile every project
+        run: |
+          fail=0
+          for ino in $(find projects -name '*.ino' | sort); do
+            dir=$(dirname "$ino")
+            case "$dir" in
+              */esp32*|*/esp32/*) fqbn=esp32:esp32:esp32 ;;
+              */picow-*) fqbn=rp2040:rp2040:rpipicow ;;
+              */pico/*) fqbn=rp2040:rp2040:rpipico ;;
+              *) fqbn=arduino:avr:uno ;;
+            esac
+            echo "::group::$dir ($fqbn)"
+            if arduino-cli compile --fqbn "$fqbn" "$dir"; then echo "OK $dir" >> results.txt; else echo "FAILED $dir" >> results.txt; fail=1; fi
+            echo "::endgroup::"
+          done
+          cat results.txt
+          { echo "### Projects"; echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+  pi-arm64:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        with:
+          platforms: arm64
+      - name: Build and test on arm64 (Raspberry Pi OS 13 / Debian trixie, emulated)
+        run: |
+          docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src docker.io/library/rust:1-trixie bash -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev gpgv
+            cargo test --locked -p fb-core
+            cargo build --locked --release
+            cp target/release/mix-flasher /src/mix-flasher-arm64
+          '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mix-flasher-arm64
+          path: mix-flasher-arm64
+          retention-days: 14
+
+  stress-1:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Random input and simulated days of sensing
+        run: |
+          export FB_STRESS_SECS=$(awk "BEGIN{h=$STRESS_HOURS; if(h>5)h=5; print int(h*3600)}")
+          export FB_STRESS_SEED=${{ github.run_id }}
+          cargo test --locked --release -p fb-core stress -- --ignored --nocapture 2>&1 | tee stress.log
+          { echo "### Stress round 1"; echo '```'; grep -E "rounds|simulated|test result" stress.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  stress-2:
+    needs: stress-1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Second round, different random seed
+        run: |
+          export FB_STRESS_SECS=$(awk "BEGIN{h=$STRESS_HOURS; if(h>5)h=5; print int(h*3600)}")
+          export FB_STRESS_SEED=$(( ${{ github.run_id }} * 7 + 3 ))
+          cargo test --locked --release -p fb-core stress -- --ignored --nocapture 2>&1 | tee stress.log
+          { echo "### Stress round 2"; echo '```'; grep -E "rounds|simulated|test result" stress.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  summary:
+    needs: [checks, sketches, pi-arm64, stress-1, stress-2]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Results
+        run: |
+          {
+            echo "## Overnight test"
+            echo "| Part | Result |"
+            echo "|---|---|"
+            echo "| Build, lint, tests, live downloads | ${{ needs.checks.result }} |"
+            echo "| Every project compiles | ${{ needs.sketches.result }} |"
+            echo "| Raspberry Pi (arm64) build and tests | ${{ needs['pi-arm64'].result }} |"
+            echo "| Stress round 1 | ${{ needs['stress-1'].result }} |"
+            echo "| Stress round 2 | ${{ needs['stress-2'].result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
