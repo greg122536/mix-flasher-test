@@ -218,7 +218,7 @@ mod remaster_tests {
         std::fs::write(d.join("root/boot/grub/grub.cfg"), "set timeout=30\nmenuentry \"Install\" {\n\tlinux\t/casper/vmlinuz  ---\n}\n").unwrap();
         let run = |a: &[String]| {
             let o = Command::new(&a[0]).args(&a[1..]).output().unwrap();
-            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            assert!(o.status.success(), "{} failed ({}):\n{}\n{}", a.join(" "), o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         };
         run(&["xorriso".into(), "-as".into(), "mkisofs".into(), "-quiet".into(), "-o".into(), d.join("in.iso").display().to_string(), d.join("root").display().to_string()]);
         run(&extract_argv(&d.join("in.iso"), &d.join("grub.cfg")));

@@ -21,7 +21,7 @@ permissions:
 
 concurrency:
   group: overnight
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -111,7 +111,7 @@ jobs:
         run: |
           docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src docker.io/library/rust:1-trixie bash -euc '
             apt-get update
-            apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev gpgv
+            apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev gpgv xorriso
             cargo test --locked -p fb-core
             cargo build --locked --release
             cp target/release/mix-flasher /src/mix-flasher-arm64
