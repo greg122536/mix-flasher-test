@@ -627,6 +627,12 @@ pub fn plan(board: Board, found: &Found, dirs: &Dirs) -> Result<Vec<Op>, String>
 
 /// Fetches an https address with curl. For GitHub, uses the token of a signed-in `gh` (higher
 /// search limits), handed to curl on its input so it never shows in the process list.
+/// True for addresses that answer in JSON: the project sites' APIs and .json files.
+#[must_use]
+pub fn wants_json(url: &str) -> bool {
+    url.starts_with("https://api.github.com/") || url.contains("/api/v4/") || url.contains("/api/v1/") || url.split(['?', '#']).next().is_some_and(|u| u.ends_with(".json"))
+}
+
 pub fn fetch(url: &str) -> Result<String, String> {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -639,7 +645,10 @@ pub fn fetch(url: &str) -> Result<String, String> {
         None
     };
     let mut cmd = Command::new("curl");
-    cmd.args(["-sSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "8", "--max-time", "20", "-H", "Accept: application/json", "-A", "mix-flasher"]);
+    // Only the project sites' search APIs get asked for JSON: some download servers (Kali's)
+    // answer a JSON request with mirror details instead of the file.
+    let accept = if wants_json(url) { "Accept: application/json" } else { "Accept: */*" };
+    cmd.args(["-sSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "8", "--max-time", "20", "-H", accept, "-A", "mix-flasher"]);
     if token.is_some() {
         cmd.args(["-H", "@-"]);
     }
@@ -726,6 +735,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_apis_are_asked_for_json() {
+        assert!(wants_json("https://api.github.com/search/repositories?q=x"));
+        assert!(wants_json("https://gitlab.com/api/v4/projects?search=x"));
+        assert!(wants_json("https://codeberg.org/api/v1/repos/search?q=x"));
+        assert!(wants_json("https://fedoraproject.org/releases.json"));
+        assert!(!wants_json("https://cdimage.kali.org/current/SHA256SUMS"));
+    }
 
     #[test]
     fn release_files_come_only_from_the_projects_own_site() {
