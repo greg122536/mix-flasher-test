@@ -63,7 +63,7 @@ impl Canvas {
                 }
             }
             xs.sort_by(f32::total_cmp);
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 let x0 = (pair[0] + 0.5).max(0.0) as usize;
                 let x1 = ((pair[1] + 0.5).max(0.0) as usize).min(self.w);
                 let row = y as usize * self.w;

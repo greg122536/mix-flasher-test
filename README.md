@@ -1,3 +1,11 @@
+> [!CAUTION]
+> **UNTESTED: WORK IN PROGRESS. Not ready for real use.**
+>
+> This is the public test copy of Mix Flasher. It has not been tested on real hardware yet, and
+> parts are still being built. It writes to BIOS chips, boards and drives: a mistake can leave a
+> computer that won't start or a board that won't work. Don't use it on anything you can't
+> afford to lose, and keep backups.
+
 # Mix Flasher
 
 A Linux app for putting things onto hardware safely, with one button wherever it can be

@@ -356,7 +356,7 @@ pub fn parse(b: &[u8]) -> Result<Packet, String> {
             if pairs == 0 || pairs > MAX_IQ_PAIRS || b.len() != 20 + pairs * 2 {
                 return Err("CSI size doesn't match its header".into());
             }
-            let iq: Vec<(f32, f32)> = b[20..].chunks_exact(2).map(|p| (f32::from(p[0] as i8), f32::from(p[1] as i8))).collect();
+            let iq: Vec<(f32, f32)> = b[20..].as_chunks::<2>().0.iter().map(|p| (f32::from(p[0] as i8), f32::from(p[1] as i8))).collect();
             let amplitudes = iq.iter().map(|(x, y)| x.hypot(*y)).collect();
             // Phase (radians): breathing moves it more cleanly than it moves the amplitude.
             let phases = iq.iter().map(|(x, y)| y.atan2(*x)).collect();
