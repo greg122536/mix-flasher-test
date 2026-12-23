@@ -8,6 +8,7 @@ compile_error!("Mix Flasher runs on Linux only.");
 pub mod autoinstall;
 pub mod bios;
 pub mod catalog;
+pub mod chipguard;
 pub mod connect;
 pub mod deps;
 pub mod devices;

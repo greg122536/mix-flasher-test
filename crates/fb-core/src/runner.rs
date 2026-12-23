@@ -49,6 +49,9 @@ pub trait Host {
 
 /// Runs a program and streams its output, stdout and stderr together.
 pub fn exec_streaming(program: &str, args: &[String], cwd: Option<&Path>, mut line: impl FnMut(&str)) -> io::Result<(i32, String)> {
+    if let Some(why) = crate::chipguard::refuse(program, args) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    }
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(d) = cwd {
@@ -289,6 +292,7 @@ pub fn run(board: Board, ops: &[Op], host: &mut dyn Host) -> Result<(), String> 
                     flash = install::parse_flash_size(&out);
                     host.say(&format!("Your board has {} of flash.", flash.map_or("an unknown amount".into(), |m| format!("{m} MB"))));
                 }
+                check_project(dir)?;
                 let env = install::pick_build(choices, flash).ok_or("Couldn't tell how much flash the board has, so Mix Flasher can't pick the right build.")?;
                 let args: Vec<String> = ["run", "-d", &dir.display().to_string(), "-e", &env, "-t", "upload", "--upload-port", &port].iter().map(|s| (*s).to_string()).collect();
                 let (code, out) = host.exec("pio", &args, None).map_err(|e| format!("Couldn't start PlatformIO: {e}"))?;
@@ -378,6 +382,32 @@ fn cache_name(dir: &Path) -> String {
     full[..16].to_string()
 }
 
+/// Reads a PlatformIO project's settings and scripts (not its build output or tool folders) and
+/// refuses it if it would change fuses or eFuses or write the board its own way.
+fn check_project(dir: &Path) -> Result<(), String> {
+    fn walk(d: &Path, depth: u8, out: &mut Vec<(String, String)>, root: &Path) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() && depth < 6 && !name.starts_with('.') && name != "node_modules" {
+                walk(&p, depth + 1, out, root);
+            } else if ft.is_file() && (name == "platformio.ini" || name.ends_with(".py") || name.ends_with(".sh")) {
+                if let Ok(t) = fs::read_to_string(&p) {
+                    out.push((p.strip_prefix(root).unwrap_or(&p).display().to_string(), t));
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, 0, &mut files, dir);
+    match crate::chipguard::refuse_project(&files) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
 /// A port path is passed into the container: keep it to plain characters.
 fn plain(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
@@ -387,6 +417,7 @@ fn plain(s: &str) -> bool {
 /// it never runs on this computer directly). ESP32 and Uno boards are written from inside the
 /// container through their serial port only; a Pico's .uf2 is copied out and written here.
 fn container_build(board: Board, host: &mut dyn Host, dir: &Path, env: &str) -> Result<(), String> {
+    check_project(dir)?;
     let engine = if host.has("podman") { "podman" } else { "docker" };
     if !plain(env) {
         return Err("That build name has unusual characters, so Mix Flasher won't use it.".into());
@@ -584,6 +615,18 @@ mod tests {
         let e = run(Board::Uno, &uno_plan(), &mut h).unwrap_err();
         assert!(e.contains("arduino-cli is needed"));
         assert!(!h.log.iter().any(|l| l.starts_with("exec")), "nothing runs after a no");
+    }
+
+    #[test]
+    fn a_project_that_sets_fuses_is_never_built() {
+        let dir = std::env::temp_dir().join(format!("mf-fuse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::write(dir.join("platformio.ini"), "[env:uno]\nboard = uno\n").unwrap();
+        assert!(check_project(&dir).is_ok());
+        fs::write(dir.join("scripts/fuses.py"), "env.Execute('avrdude -U lfuse:w:0xE2:m')").unwrap();
+        assert!(check_project(&dir).unwrap_err().contains("fuses"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -928,7 +928,7 @@ fn paint(cr: &cairo::Context, cv: &Canvas) {
         for y in 0..cv.h {
             let row = &cv.px[y * cv.w..(y + 1) * cv.w];
             let out = &mut data[y * stride..y * stride + cv.w * 4];
-            for (o, p) in out.chunks_exact_mut(4).zip(row) {
+            for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(row) {
                 o.copy_from_slice(&p.to_ne_bytes());
             }
         }

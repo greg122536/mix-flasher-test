@@ -1018,6 +1018,37 @@ impl BiosPage {
             let res = (|| {
                 let tmp = Dirs::standard().work.join("bios-reads");
                 std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+                // Last checks, with the clip on, right before writing.
+                let say = |t: &str| {
+                    let _ = tx.send(Msg::Status(t.into()));
+                };
+                let line = |l: &str| {
+                    let _ = tx.send(Msg::Line(l.to_string()));
+                };
+                say("Checking it's still the same chip\u{2026}");
+                let (_, out) = runner::exec_streaming(tool, &bios::probe_args()?, None, line).map_err(|e| format!("Couldn't start {tool}: {e}"))?;
+                match bios::parse_probe(&out).chip() {
+                    Some((name, bytes)) if bytes == data.len() as u64 && (name == chip || chip.split('/').any(|c| c == name) || name.split('/').any(|n| n == chip)) => {}
+                    Some((name, bytes)) => return Err(format!("Nothing was written: the chip now answers as {name} ({}), not the {chip} that was backed up. Check the clip is on the right chip.", bios::size_text(bytes))),
+                    None => return Err("Nothing was written: the chip didn't answer. Press the clip on firmly and try again.".into()),
+                }
+                say("Reading the chip once more to compare it with your backup (about a minute)\u{2026}");
+                let now_file = tmp.join("before-write.bin");
+                let _ = std::fs::remove_file(&now_file);
+                let (code, _) = runner::exec_streaming(tool, &bios::read_args(&chip, &now_file)?, None, line).map_err(|e| format!("Couldn't start {tool}: {e}"))?;
+                let now = std::fs::read(&now_file).unwrap_or_default();
+                let _ = std::fs::remove_file(&now_file);
+                if code != 0 {
+                    return Err("Nothing was written: the chip couldn't be read. Press the clip on firmly and try again.".into());
+                }
+                bios::check_read(&now, data.len() as u64).map_err(|e| format!("Nothing was written. {e}"))?;
+                if bios::backup_with(&data_dir(), now.len() as u64, &bios::sha256_hex(&now)).is_none() {
+                    return Err("Nothing was written: what's on the chip now doesn't match any saved backup, so it couldn't be put back if something went wrong. Go back to \u{201c}Back up\u{201d} and make a backup of this chip first.".into());
+                }
+                bios::same_layout(&now, &data).map_err(|e| format!("Nothing was written. {e}"))?;
+                if now == data {
+                    return Err("Nothing was written: the chip already holds exactly this file.".into());
+                }
                 let file = tmp.join("to-write.bin");
                 std::fs::write(&file, &data).map_err(|e| e.to_string())?;
                 let _ = tx.send(Msg::Status("Writing and checking (several minutes; don't touch the clip)\u{2026}".into()));

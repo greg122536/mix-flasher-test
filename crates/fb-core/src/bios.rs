@@ -386,6 +386,30 @@ pub fn backup_intact(file: &Path) -> bool {
     want.split_whitespace().next() == Some(sha256_hex(&data).as_str())
 }
 
+/// The saved backup whose contents are exactly `sha256`, if there is one (its `.sha256` file must
+/// still match too).
+#[must_use]
+pub fn backup_with(dir: &Path, bytes: u64, sha256: &str) -> Option<PathBuf> {
+    backups_for(dir, bytes).into_iter().find(|p| fs::read(p).is_ok_and(|d| sha256_hex(&d) == sha256))
+}
+
+/// True if the data starts like a full Intel image (a flash descriptor at 0x10).
+#[must_use]
+pub fn has_descriptor(data: &[u8]) -> bool {
+    data.get(0x10..0x14) == Some(&[0x5a, 0xa5, 0xf0, 0x0f])
+}
+
+/// Compares a new image with what's on the chip now. A chip that holds a full Intel image
+/// (descriptor, ME, BIOS) must get a full image, and a chip that holds only part of one (the
+/// second chip of a two-chip computer) must not get a full image: the wrong kind won't start.
+pub fn same_layout(on_chip: &[u8], new: &[u8]) -> Result<(), String> {
+    match (has_descriptor(on_chip), has_descriptor(new)) {
+        (true, false) => Err("The chip holds a full image (it starts with Intel's flash descriptor), but this file doesn't. It's probably only the BIOS part, or for another computer: the computer wouldn't start with it.".into()),
+        (false, true) => Err("This file is a full image (it starts with Intel's flash descriptor), but this chip only holds part of one. On a two-chip computer, write the part made for this chip.".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Checks a firmware file before it may be written to a chip of `chip_bytes`.
 ///
 /// - the size must match the chip exactly;
@@ -449,6 +473,27 @@ pub fn split_image(data: &[u8], chips: &[u64]) -> Result<Vec<Vec<u8>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_of_the_wrong_kind_for_the_chip_is_refused() {
+        let mut full = vec![0xffu8; 4096];
+        full[0x10..0x14].copy_from_slice(&[0x5a, 0xa5, 0xf0, 0x0f]);
+        let part = vec![0xffu8; 4096];
+        assert!(same_layout(&full, &full).is_ok() && same_layout(&part, &part).is_ok());
+        assert!(same_layout(&full, &part).is_err());
+        assert!(same_layout(&part, &full).is_err());
+    }
+
+    #[test]
+    fn only_a_backup_of_exactly_whats_on_the_chip_counts() {
+        let dir = std::env::temp_dir().join(format!("mf-bk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data = vec![7u8; 1024];
+        let b = save_backup(&dir, "x230", "W25Q64", "1", &data).unwrap();
+        assert_eq!(backup_with(&dir, 1024, &sha256_hex(&data)), Some(b.file));
+        assert_eq!(backup_with(&dir, 1024, &sha256_hex(&[8u8; 1024])), None, "same size from another chip doesn't count");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn markings_give_size_and_voltage() {

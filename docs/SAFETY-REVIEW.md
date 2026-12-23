@@ -30,6 +30,27 @@ The app now reads and writes: BIOS chips through the CH341A, boards, USB sticks 
 | Installing tools behind your back | Setup shows exactly what will be installed and asks for your password each time | `runner.rs`, `main.rs` |
 | Wrong tool for a smart-home chip | A marking match is only a suggestion; the flashing tool's own chip check must agree before writing. Lockable chips warn that unlocking erases them | `smarthome.rs` |
 
+## Chip safeguards (December 2026)
+
+Aimed at the ways a chip gets destroyed or locked for good, not just written wrong.
+
+| Risk | Safeguard |
+|---|---|
+| Burning eFuses, fuses or lock bits (ESP32 flash voltage, AVR fuses, STM32 read protection, Pico 2 one-time memory) | Refused for every program, from every page and every project, by one last check that every command passes through (`chipguard`). Reading them stays allowed |
+| A "force" switch skipping a tool's own check that the firmware is for this chip | Refused (esptool `--force`, avrdude `-F`/`-u`, flashprog `-f`) |
+| Write protection that can be permanent on some flash chips | Only status, list and disable are allowed |
+| A downloaded or catalogue project that sets fuses, burns a bootloader or writes the board with its own command | Its settings and scripts are read before building; it's refused with the reason |
+| Writing while the clip has slipped to the other chip, or onto a different chip than was backed up | Right before writing, the chip is checked again and read once more |
+| Writing with no way back (a backup of another computer of the same size counted before) | That read must match a saved backup exactly, or nothing is written |
+| A BIOS file of the wrong kind (only the BIOS part for a full-image chip, or the reverse) | Refused before writing |
+| 5 V on the data lines (the common black CH341A) | The 3.3 V multimeter check, before the clip goes on a computer |
+| 1.8 V chips on a 3.3 V programmer | Refused |
+| A write that doesn't check out | flashprog reads it back; if it doesn't match, it says not to turn the computer on and offers the backup |
+
+What software can't prevent: a clip put on backwards, the computer's battery or charger left
+connected, or a 1.8 V chip with a wrong marking. The guide asks for each of these in its
+checklist before the CH341A is plugged in.
+
 ## Zero-trust audit (December 2026)
 
 Everything from outside was treated as hostile: the network, downloads, boards, online projects, other users on the computer and the build pipeline. Found and fixed:
