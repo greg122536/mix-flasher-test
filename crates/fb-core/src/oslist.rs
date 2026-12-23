@@ -120,27 +120,40 @@ pub struct Image {
     pub sha256: String,
 }
 
-/// Simple `*` matching.
+/// `*` matching, where `*` stands for a version only: digits, dots, dashes and underscores, with
+/// no two letters in a row. So "debian-*-amd64" can't pick "debian-mac-13.8.0-amd64", and
+/// "proxmox-ve_*.iso" can't pick an arm64 or release-candidate file.
 #[must_use]
 pub fn glob(pattern: &str, name: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == name;
+    fn version_like(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars().any(|c| c.is_ascii_digit())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            && !s.as_bytes().windows(2).any(|w| w[0].is_ascii_alphabetic() && w[1].is_ascii_alphabetic())
     }
-    let mut rest = name;
-    for (i, p) in parts.iter().enumerate() {
-        if i == 0 {
-            let Some(r) = rest.strip_prefix(p) else { return false };
-            rest = r;
-        } else if i == parts.len() - 1 {
-            return rest.ends_with(p) && rest.len() >= p.len();
-        } else if let Some(at) = rest.find(p) {
-            rest = &rest[at + p.len()..];
-        } else {
-            return false;
+    fn go(parts: &[&str], name: &str) -> bool {
+        match parts {
+            [] => name.is_empty(),
+            [last] => name == *last,
+            [p, rest @ ..] => {
+                let Some(after) = name.strip_prefix(p) else { return false };
+                // Try every length for this `*`, shortest first.
+                (1..=after.len()).filter(|n| after.is_char_boundary(*n)).any(|n| version_like(&after[..n]) && go(rest, &after[n..]))
+            }
         }
     }
-    true
+    let parts: Vec<&str> = pattern.split('*').collect();
+    go(&parts, name)
+}
+
+/// Says which images a checksum list does have, when none fits, so the pattern can be fixed.
+fn no_match(list: &str) -> String {
+    let isos: Vec<&str> = list
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == '*')
+        .filter(|w| w.ends_with(".iso") && w.len() < 120 && w.chars().all(|c| c.is_ascii_graphic()))
+        .take(12)
+        .collect();
+    format!("Its checksum list doesn't name a matching image. It lists: {}", if isos.is_empty() { "no images".into() } else { isos.join(", ") })
 }
 
 /// Compares names by their numbers, so "24.04.10" is newer than "24.04.9".
@@ -297,12 +310,12 @@ pub fn resolve_with(source: &Source, get: &dyn Fn(&str) -> Result<String, String
                 // Ubuntu signs its checksum lists: a hacked mirror can't swap image and list.
                 verify_ubuntu(&text, &get(&format!("{list}.gpg"))?)?;
             }
-            let (name, sha256) = pick_sums(&text, pattern).ok_or("Its checksum list doesn't name a matching image.")?;
+            let (name, sha256) = pick_sums(&text, pattern).ok_or_else(|| no_match(&text))?;
             Ok(Image { url: format!("{}{name}", dir_of(list)), name, sha256 })
         }
         Source::BsdSums { list, pattern } => {
             let text = get(list)?;
-            let (name, sha256) = pick_bsd(&text, pattern).ok_or("Its checksum list doesn't name a matching image.")?;
+            let (name, sha256) = pick_bsd(&text, pattern).ok_or_else(|| no_match(&text))?;
             Ok(Image { url: format!("{}{name}", dir_of(list)), name, sha256 })
         }
         Source::Single { image, sum } => {
@@ -368,6 +381,14 @@ mod tests {
         assert!(glob("archlinux-x86_64.iso", "archlinux-x86_64.iso"));
         assert!(!glob("archlinux-x86_64.iso", "archlinux-2026.12.01-x86_64.iso"));
         assert!(glob("Rocky-10.*-x86_64-minimal.iso", "Rocky-10.1-x86_64-minimal.iso"));
+        assert!(glob("Rocky-10.*-x86_64-minimal.iso", "Rocky-10.3-20261113.0-x86_64-minimal.iso"));
+        assert!(glob("kali-linux-*-installer-amd64.iso", "kali-linux-2026.4a-installer-amd64.iso"));
+        // Found by the live check: these picked the wrong image before.
+        assert!(!glob("debian-*-amd64-netinst.iso", "debian-mac-13.8.0-amd64-netinst.iso"));
+        assert!(glob("debian-*-amd64-netinst.iso", "debian-13.8.0-amd64-netinst.iso"));
+        assert!(!glob("proxmox-ve_*.iso", "proxmox-ve_9.3-1-arm64.iso"));
+        assert!(glob("proxmox-ve_*.iso", "proxmox-ve_9.3-1.iso"));
+        assert!(!glob("ubuntu-*-live-server-amd64.iso", "ubuntu-28.04-rc1-live-server-amd64.iso"));
     }
 
     #[test]
