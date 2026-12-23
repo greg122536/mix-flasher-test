@@ -153,7 +153,12 @@ fn no_match(list: &str) -> String {
         .filter(|w| w.ends_with(".iso") && w.len() < 120 && w.chars().all(|c| c.is_ascii_graphic()))
         .take(12)
         .collect();
-    format!("Its checksum list doesn't name a matching image. It lists: {}", if isos.is_empty() { "no images".into() } else { isos.join(", ") })
+    format!("Its checksum list doesn't name a matching image. It lists: {}", if isos.is_empty() {
+        let start: String = list.chars().take(160).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        format!("no images (it was {} bytes, starting: {start:?})", list.len())
+    } else {
+        isos.join(", ")
+    })
 }
 
 /// Compares names by their numbers, so "24.04.10" is newer than "24.04.9".
