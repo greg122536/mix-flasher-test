@@ -80,17 +80,21 @@ jobs:
       - name: Compile every project
         run: |
           fail=0
+          build() {
+            echo "::group::$1 ($2)"
+            if arduino-cli compile --fqbn "$2" "$1"; then echo "OK $1 ($2)" >> results.txt; else echo "FAILED $1 ($2)" >> results.txt; fail=1; fi
+            echo "::endgroup::"
+          }
           for ino in $(find projects -name '*.ino' | sort); do
             dir=$(dirname "$ino")
             case "$dir" in
-              */esp32*|*/esp32/*) fqbn=esp32:esp32:esp32 ;;
-              */picow-*) fqbn=rp2040:rp2040:rpipicow ;;
-              */pico/*) fqbn=rp2040:rp2040:rpipico ;;
-              *) fqbn=arduino:avr:uno ;;
+              # S3 only, with the board settings the app uses too (PSRAM, USB mode).
+              */esp32s3/*) build "$dir" "esp32:esp32:esp32s3:$(cat "$dir/board-options.txt")" ;;
+              */esp32*|*/esp32/*) build "$dir" esp32:esp32:esp32; build "$dir" esp32:esp32:esp32s3 ;;
+              */picow-*) build "$dir" rp2040:rp2040:rpipicow ;;
+              */pico/*) build "$dir" rp2040:rp2040:rpipico ;;
+              *) build "$dir" arduino:avr:uno ;;
             esac
-            echo "::group::$dir ($fqbn)"
-            if arduino-cli compile --fqbn "$fqbn" "$dir"; then echo "OK $dir" >> results.txt; else echo "FAILED $dir" >> results.txt; fail=1; fi
-            echo "::endgroup::"
           done
           cat results.txt
           { echo "### Projects"; echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

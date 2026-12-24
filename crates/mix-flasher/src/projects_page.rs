@@ -5,7 +5,7 @@
 //! Mix Flasher hasn't checked.
 
 use adw::prelude::*;
-use fb_core::catalog::{self, Category, Fun};
+use fb_core::catalog::{self, Category, Fun, How};
 use fb_core::connect::{self, Board, Highlight, Status};
 use fb_core::devices::Device;
 use fb_core::install::{self, Dirs, Item, Lang, Queue, Until};
@@ -164,6 +164,18 @@ fn dim(text: &str) -> gtk::Label {
     let l = gtk::Label::builder().label(text).xalign(0.0).wrap(true).build();
     l.add_css_class("dim-label");
     l
+}
+
+/// Opens the same sensor setup as the Live view.
+fn sensor_button() -> gtk::Button {
+    let b = gtk::Button::with_label("Set up a sensor board\u{2026}");
+    b.set_valign(gtk::Align::Center);
+    b.connect_clicked(|b| {
+        if let Some(w) = b.root().and_downcast::<gtk::Window>() {
+            crate::sensor_setup::open(&w);
+        }
+    });
+    b
 }
 
 /// A button that does one thing, or a menu when there are several choices.
@@ -540,7 +552,8 @@ impl ProjectsPage {
 
     fn fun_row(self: &Rc<Self>, f: &'static Fun, every_board: bool) -> gtk::Widget {
         let mut sub = f.summary.to_string();
-        if f.parts.is_empty() {
+        if matches!(f.how, How::LiveView | How::Info) {
+        } else if f.parts.is_empty() {
             sub.push_str("\nNothing to wire.");
         } else {
             sub.push_str(&format!("\nNeeds: {}.", f.parts.join(", ")));
@@ -579,7 +592,11 @@ impl ProjectsPage {
         if let Some(extra) = crate::owner_page::extra(f.id) {
             row.add_suffix(&extra);
         }
-        row.add_suffix(&choice_button(if every_board { "Add to\u{2026}" } else { "Add" }, choices));
+        match f.how {
+            How::Info => {}
+            How::LiveView => row.add_suffix(&sensor_button()),
+            _ => row.add_suffix(&choice_button(if every_board { "Add to\u{2026}" } else { "Add" }, choices)),
+        }
         row.upcast()
     }
 

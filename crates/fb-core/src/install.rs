@@ -388,7 +388,7 @@ fn arduino_core(board: Board) -> Vec<Op> {
 
 /// The steps for a sketch (from the catalogue, a file or pasted) in `dir/<name>/<name>.ino`.
 fn sketch_ops(board: Board, name: &str, files: Vec<(String, String)>, libs: &[catalog::Lib], wifi: bool, dirs: &Dirs) -> Result<Vec<Op>, String> {
-    let fqbn = catalog::fqbn(board, wifi).ok_or("This board doesn't take Arduino sketches.")?;
+    let fqbn = catalog::sketch_fqbn(board, wifi, files.iter().map(|(p, b)| (p.as_str(), b.as_str()))).ok_or("This board doesn't take Arduino sketches.")?;
     let dir = dirs.work.join(name);
     let mut ops = arduino_core(board);
     for l in libs {
@@ -400,7 +400,7 @@ fn sketch_ops(board: Board, name: &str, files: Vec<(String, String)>, libs: &[ca
     ops.push(Op::Run {
         what: "Building it".into(),
         program: "arduino-cli".into(),
-        args: vec!["compile".into(), "--fqbn".into(), fqbn.into(), "--output-dir".into(), out.display().to_string(), sketch.display().to_string()],
+        args: vec!["compile".into(), "--fqbn".into(), fqbn.clone(), "--output-dir".into(), out.display().to_string(), sketch.display().to_string()],
         cwd: None,
     });
     if is_pico(board) {
@@ -410,7 +410,7 @@ fn sketch_ops(board: Board, name: &str, files: Vec<(String, String)>, libs: &[ca
         ops.push(Op::Run {
             what: "Writing it to the board".into(),
             program: "arduino-cli".into(),
-            args: vec!["upload".into(), "--fqbn".into(), fqbn.into(), "-p".into(), "{port}".into(), "--input-dir".into(), out.display().to_string(), sketch.display().to_string()],
+            args: vec!["upload".into(), "--fqbn".into(), fqbn, "-p".into(), "{port}".into(), "--input-dir".into(), out.display().to_string(), sketch.display().to_string()],
             cwd: None,
         });
     }
@@ -658,6 +658,8 @@ fn catalog_ops(board: Board, f: &Fun, variant: Option<&str>, dirs: &Dirs) -> Res
             ])
         }
         How::FlipperUpdate { .. } | How::FlipperFiles { .. } => Err("That's for a Flipper.".into()),
+        How::LiveView => Err("Set this one up with \u{201c}Set up a sensor board\u{2026}\u{201d}.".into()),
+        How::Info => Err("That one is just information: there's nothing to write.".into()),
     }
 }
 

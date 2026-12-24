@@ -105,6 +105,10 @@ pub enum How {
     FlipperUpdate { url: &'static str, sha256: &'static str, size: u64 },
     /// Files copied onto a Flipper's SD card.
     FlipperFiles { dir: &'static str, files: &'static [SrcFile] },
+    /// Nothing to write from the list: the Live view's "Set up a sensor board" does it.
+    LiveView,
+    /// Help text only: nothing to write or install.
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +139,7 @@ impl Fun {
     /// Python files sit next to what's there instead.
     #[must_use]
     pub fn replaces_program(&self) -> bool {
-        !matches!(self.how, How::FlipperFiles { .. })
+        !matches!(self.how, How::FlipperFiles { .. } | How::LiveView | How::Info)
     }
 
     /// The choices to ask about for `board` (e.g. "Pico" / "Pico W"). Empty: nothing to ask.
@@ -204,6 +208,34 @@ pub static FUN: &[Fun] = &[
         how: How::FlipperFiles { dir: "/ext/music_player", files: &[SrcFile { path: "fur_elise.fmf", body: include_str!("../../../projects/fun/flipper/songs/fur_elise.fmf") }, SrcFile { path: "korobeiniki.fmf", body: include_str!("../../../projects/fun/flipper/songs/korobeiniki.fmf") }, SrcFile { path: "ode_to_joy.fmf", body: include_str!("../../../projects/fun/flipper/songs/ode_to_joy.fmf") }, SrcFile { path: "twinkle_twinkle.fmf", body: include_str!("../../../projects/fun/flipper/songs/twinkle_twinkle.fmf") }, SrcFile { path: "when_the_saints.fmf", body: include_str!("../../../projects/fun/flipper/songs/when_the_saints.fmf") }] } },
     Fun { id: "flipper-christmas", title: "Christmas song pack", categories: &[Category::Sound], boards: &[Board::FlipperZero], summary: "Jingle Bells, We Wish You a Merry Christmas, Deck the Halls and Silent Night for the Flipper's built-in Music Player.", parts: &[], keywords: "music songs christmas holiday carols fmf", source: Source::BuiltIn,
         how: How::FlipperFiles { dir: "/ext/music_player", files: &[SrcFile { path: "deck_the_halls.fmf", body: include_str!("../../../projects/fun/flipper/christmas/deck_the_halls.fmf") }, SrcFile { path: "jingle_bells.fmf", body: include_str!("../../../projects/fun/flipper/christmas/jingle_bells.fmf") }, SrcFile { path: "silent_night.fmf", body: include_str!("../../../projects/fun/flipper/christmas/silent_night.fmf") }, SrcFile { path: "we_wish_you.fmf", body: include_str!("../../../projects/fun/flipper/christmas/we_wish_you.fmf") }] } },
+    Fun { id: "s3-voice-recorder", title: "Voice recorder", categories: &[Category::Sound, Category::Tools], boards: &[Board::Esp32S3], summary: "Press BOOT to record, press again to stop. Saves WAV files to a microSD card; without a card it keeps up to 2 minutes in memory and sends it to this computer (run python3 ~/.cache/mix-flasher/work/s3-voice-recorder/s3-voice-recorder/listen.py). Record people only if they agree.", parts: &["INMP441 I2S microphone", "microSD card module (3.3 V) and card (optional)", "jumper wires"], keywords: "record audio wav microphone inmp441 sd card dictaphone", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-voice-recorder", files: &[SrcFile { path: "s3-voice-recorder/s3-voice-recorder.ino", body: include_str!("../../../projects/fun/esp32s3/s3-voice-recorder/s3-voice-recorder.ino") }, SrcFile { path: "s3-voice-recorder/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-voice-recorder/board_light.h") }, SrcFile { path: "s3-voice-recorder/mic.h", body: include_str!("../../../projects/fun/esp32s3/s3-voice-recorder/mic.h") }, SrcFile { path: "s3-voice-recorder/audiolink.h", body: include_str!("../../../projects/fun/esp32s3/s3-voice-recorder/audiolink.h") }, SrcFile { path: "s3-voice-recorder/listen.py", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/listen.py") }, SrcFile { path: "s3-voice-recorder/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-voice-recorder/link.h") }, SrcFile { path: "s3-voice-recorder/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-voice-recorder/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-push-to-talk", title: "Push to talk to this computer", categories: &[Category::Sound, Category::Tools], boards: &[Board::Esp32S3], summary: "Hold BOOT and speak: this computer saves the sound and writes down the words with whisper.cpp or Whisper, offline, over the USB cable. After writing, run python3 ~/.cache/mix-flasher/work/s3-push-to-talk/s3-push-to-talk/listen.py (the top of that file says how to install the speech-to-text).", parts: &["INMP441 I2S microphone", "jumper wires"], keywords: "speech to text dictation whisper transcribe microphone inmp441 voice", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-push-to-talk", files: &[SrcFile { path: "s3-push-to-talk/s3-push-to-talk.ino", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/s3-push-to-talk.ino") }, SrcFile { path: "s3-push-to-talk/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/board_light.h") }, SrcFile { path: "s3-push-to-talk/mic.h", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/mic.h") }, SrcFile { path: "s3-push-to-talk/audiolink.h", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/audiolink.h") }, SrcFile { path: "s3-push-to-talk/listen.py", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/listen.py") }, SrcFile { path: "s3-push-to-talk/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/link.h") }, SrcFile { path: "s3-push-to-talk/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-push-to-talk/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-voice-commands", title: "Voice commands (on the board)", categories: &[Category::Sound, Category::Lights], boards: &[Board::Esp32S3], summary: "Teach the board up to 5 words in your own voice, then say one to change its light. All on the board, no computer or internet. Set up in a serial monitor at 115200: teach 1 lamp.", parts: &["INMP441 I2S microphone", "jumper wires"], keywords: "ai wake word speech recognition voice command offline microphone inmp441", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-voice-commands", files: &[SrcFile { path: "s3-voice-commands/s3-voice-commands.ino", body: include_str!("../../../projects/fun/esp32s3/s3-voice-commands/s3-voice-commands.ino") }, SrcFile { path: "s3-voice-commands/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-voice-commands/board_light.h") }, SrcFile { path: "s3-voice-commands/mic.h", body: include_str!("../../../projects/fun/esp32s3/s3-voice-commands/mic.h") }, SrcFile { path: "s3-voice-commands/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-voice-commands/link.h") }, SrcFile { path: "s3-voice-commands/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-voice-commands/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-gesture-trainer", title: "Gesture trainer (neural network on the board)", categories: &[Category::Sensors, Category::Games], boards: &[Board::Esp32S3], summary: "Show it 3 movements and a small neural network learns them, trained on the board itself. Then it names the movement you make. Use a serial monitor at 115200.", parts: &["MPU6050 (GY-521) motion sensor", "jumper wires"], keywords: "ai machine learning tensor gesture motion accelerometer train", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-gesture-trainer", files: &[SrcFile { path: "s3-gesture-trainer/s3-gesture-trainer.ino", body: include_str!("../../../projects/fun/esp32s3/s3-gesture-trainer/s3-gesture-trainer.ino") }, SrcFile { path: "s3-gesture-trainer/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-gesture-trainer/board_light.h") }, SrcFile { path: "s3-gesture-trainer/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-gesture-trainer/link.h") }, SrcFile { path: "s3-gesture-trainer/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-gesture-trainer/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-own-network-capture", title: "Capture your own Wi-Fi for Wireshark", categories: &[Category::Wireless, Category::Tools], boards: &[Board::Esp32S3], summary: "Joins your own network with its password and saves what its access point sends and receives to a .pcap file (message headers only for data, never contents). Only for a network that is yours. After writing, run python3 ~/.cache/mix-flasher/work/s3-own-network-capture/s3-own-network-capture/capture.py.", parts: &[], keywords: "pcap wireshark packet capture sniffer network analysis", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-own-network-capture", files: &[SrcFile { path: "s3-own-network-capture/s3-own-network-capture.ino", body: include_str!("../../../projects/fun/esp32s3/s3-own-network-capture/s3-own-network-capture.ino") }, SrcFile { path: "s3-own-network-capture/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-own-network-capture/board_light.h") }, SrcFile { path: "s3-own-network-capture/capture.py", body: include_str!("../../../projects/fun/esp32s3/s3-own-network-capture/capture.py") }, SrcFile { path: "s3-own-network-capture/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-own-network-capture/link.h") }, SrcFile { path: "s3-own-network-capture/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-own-network-capture/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-usb-macro", title: "USB macro button", categories: &[Category::Tools], boards: &[Board::Esp32S3], summary: "The S3 acts as a USB keyboard: press the button and it types your phrase or presses your shortcut on your own computer. Plug into the socket marked USB. Set it in a serial monitor at 115200. US keyboard layout.", parts: &["push button (optional; BOOT works too)"], keywords: "usb keyboard hid macro shortcut type", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-usb-macro", files: &[SrcFile { path: "s3-usb-macro/s3-usb-macro.ino", body: include_str!("../../../projects/fun/esp32s3/s3-usb-macro/s3-usb-macro.ino") }, SrcFile { path: "s3-usb-macro/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-usb-macro/board_light.h") }, SrcFile { path: "s3-usb-macro/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-usb-macro/link.h") }, SrcFile { path: "s3-usb-macro/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-usb-macro/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-ir-remote", title: "Infrared remote learner", categories: &[Category::Wireless, Category::Tools], boards: &[Board::Esp32S3], summary: "Learns buttons from your own TV, fan or light remote and plays them back. Up to 8, set up in a serial monitor at 115200.", parts: &["IR receiver (VS1838B)", "IR LED", "NPN transistor (2N2222 or S8050)", "1 kΩ and 100 Ω resistors"], keywords: "ir infrared remote tv learn replay", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-ir-remote", files: &[SrcFile { path: "s3-ir-remote/s3-ir-remote.ino", body: include_str!("../../../projects/fun/esp32s3/s3-ir-remote/s3-ir-remote.ino") }, SrcFile { path: "s3-ir-remote/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-ir-remote/board_light.h") }, SrcFile { path: "s3-ir-remote/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-ir-remote/link.h") }, SrcFile { path: "s3-ir-remote/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-ir-remote/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-i2c-scanner", title: "I2C scanner", categories: &[Category::Tools, Category::Sensors], boards: &[Board::Esp32S3], summary: "Lists the address of every chip on the I2C pins and guesses what it is. Results in a serial monitor at 115200.", parts: &["the I2C module to check (3.3 V)", "jumper wires"], keywords: "i2c scanner address sensor debug", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-i2c-scanner", files: &[SrcFile { path: "s3-i2c-scanner/s3-i2c-scanner.ino", body: include_str!("../../../projects/fun/esp32s3/s3-i2c-scanner/s3-i2c-scanner.ino") }, SrcFile { path: "s3-i2c-scanner/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-i2c-scanner/board_light.h") }, SrcFile { path: "s3-i2c-scanner/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-i2c-scanner/link.h") }, SrcFile { path: "s3-i2c-scanner/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-i2c-scanner/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-pin-meter", title: "Pin meter (voltage and logic levels)", categories: &[Category::Tools], boards: &[Board::Esp32S3], summary: "Shows the voltage and HIGH or LOW on six pins, a rough voltmeter for your own circuits. 0 to 3.3 V only. Results in a serial monitor at 115200.", parts: &["jumper wires"], keywords: "multimeter voltmeter logic levels probe adc", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-pin-meter", files: &[SrcFile { path: "s3-pin-meter/s3-pin-meter.ino", body: include_str!("../../../projects/fun/esp32s3/s3-pin-meter/s3-pin-meter.ino") }, SrcFile { path: "s3-pin-meter/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-pin-meter/board_light.h") }, SrcFile { path: "s3-pin-meter/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-pin-meter/link.h") }, SrcFile { path: "s3-pin-meter/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-pin-meter/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "s3-serial-bridge", title: "Serial bridge", categories: &[Category::Tools], boards: &[Board::Esp32S3], summary: "A USB-to-serial adapter for your own boards and devices (3.3 V): GPIO 17 sends, GPIO 18 receives. BOOT changes the speed.", parts: &["jumper wires to the other device"], keywords: "uart serial adapter console ttl bridge", source: Source::BuiltIn,
+        how: How::Sketch { name: "s3-serial-bridge", files: &[SrcFile { path: "s3-serial-bridge/s3-serial-bridge.ino", body: include_str!("../../../projects/fun/esp32s3/s3-serial-bridge/s3-serial-bridge.ino") }, SrcFile { path: "s3-serial-bridge/board_light.h", body: include_str!("../../../projects/fun/esp32s3/s3-serial-bridge/board_light.h") }, SrcFile { path: "s3-serial-bridge/link.h", body: include_str!("../../../projects/fun/esp32s3/s3-serial-bridge/link.h") }, SrcFile { path: "s3-serial-bridge/board-options.txt", body: include_str!("../../../projects/fun/esp32s3/s3-serial-bridge/board-options.txt") }], libs: &[], wifi: false } },
+    Fun { id: "esp-ble-scanner", title: "Bluetooth scanner", categories: &[Category::Wireless, Category::Tools], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "Lists nearby Bluetooth LE devices with their names and signal strength. Only listens. Results in a serial monitor at 115200.", parts: &[], keywords: "bluetooth ble scan nearby devices signal", source: Source::BuiltIn,
+        how: How::Sketch { name: "ble-scanner", files: &[SrcFile { path: "ble-scanner/ble-scanner.ino", body: include_str!("../../../projects/fun/esp32/ble-scanner/ble-scanner.ino") }, SrcFile { path: "ble-scanner/board_light.h", body: include_str!("../../../projects/fun/esp32/ble-scanner/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "esp-wifi-channel-counter", title: "Wi-Fi channel counter", categories: &[Category::Wireless, Category::Tools], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "Counts the packets on each Wi-Fi channel so you can see how busy each really is. Only counts, stores nothing. Results in a serial monitor at 115200.", parts: &[], keywords: "wifi packet channel monitor busy", source: Source::BuiltIn,
+        how: How::Sketch { name: "wifi-channel-counter", files: &[SrcFile { path: "wifi-channel-counter/wifi-channel-counter.ino", body: include_str!("../../../projects/fun/esp32/wifi-channel-counter/wifi-channel-counter.ino") }, SrcFile { path: "wifi-channel-counter/board_light.h", body: include_str!("../../../projects/fun/esp32/wifi-channel-counter/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "s3-speech-tools", title: "Speech and recording tools for this computer", categories: &[Category::Sound, Category::Tools], boards: &[Board::Esp32S3], summary: "Free programs that work offline, to install yourself: whisper.cpp or faster-whisper (speech to text, the latter from Python), Vosk (light live speech to text), Speech Note (an app for dictation, on Flathub) and Audacity (record and edit sound). This is a list only: nothing is installed.", parts: &[], keywords: "speech to text transcribe whisper vosk speech note audacity record", source: Source::BuiltIn,
+        how: How::Info },
+    Fun { id: "ruview-sensing-node", title: "Wi-Fi sensing node (RuView) for the Live view", categories: &[Category::Wireless, Category::Sensors], boards: &[Board::Esp32S3, Board::Esp32C6, Board::Esp32C5], summary: "Lets the Live view sense movement in your own space. It is not added to the list here: use the \"Set up a sensor board…\" button (also in the Live view). Only with the agreement of everyone who lives there.", parts: &[], keywords: "ruview tracking presence sensing live view csi", source: Source::BuiltIn,
+        how: How::LiveView },
     Fun {
         id: "circuitpython",
         title: "CircuitPython",
@@ -365,6 +397,18 @@ pub fn fqbn(board: Board, wifi: bool) -> Option<&'static str> {
         Board::Pico2 => "rp2040:rp2040:rpipico2",
         Board::Uno => "arduino:avr:uno",
         Board::FlipperZero => return None,
+    })
+}
+
+/// The arduino-cli board name for a sketch, with the board settings it asks for in its
+/// `board-options.txt` (PSRAM, USB mode). The overnight test reads the same file.
+#[must_use]
+pub fn sketch_fqbn<'a>(board: Board, wifi: bool, files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    let base = fqbn(board, wifi)?;
+    let options = files.into_iter().find(|(path, _)| path.ends_with("/board-options.txt")).map(|(_, body)| body.trim());
+    Some(match options {
+        Some(o) if !o.is_empty() => format!("{base}:{o}"),
+        _ => base.to_string(),
     })
 }
 
@@ -536,6 +580,25 @@ mod tests {
         assert!(r.iter().all(|f| f.title.to_lowercase().contains("reaction")));
         assert!(search(None, "reaction zebra", None).is_empty());
         assert!(search(None, "", Some(Category::Python)).iter().all(|f| f.categories.contains(&Category::Python)));
+    }
+
+    #[test]
+    fn s3_only_sketches_carry_their_board_settings_and_show_only_for_the_s3() {
+        let mut seen = 0;
+        for f in all() {
+            let How::Sketch { files, .. } = f.how else { continue };
+            let pairs = || files.iter().map(|s| (s.path, s.body));
+            if files.iter().any(|s| s.path.ends_with("/board-options.txt")) {
+                seen += 1;
+                assert_eq!(f.boards, [Board::Esp32S3], "{}", f.id);
+                let fqbn = sketch_fqbn(Board::Esp32S3, false, pairs()).unwrap();
+                assert!(fqbn.starts_with("esp32:esp32:esp32s3:CDCOnBoot=cdc") || fqbn.contains("USBMode=default"), "{fqbn}");
+            } else if f.boards.contains(&Board::Esp32S3) {
+                assert_eq!(sketch_fqbn(Board::Esp32S3, false, pairs()).as_deref(), Some("esp32:esp32:esp32s3"), "{}", f.id);
+            }
+        }
+        assert!(seen >= 10);
+        assert!(!for_board(Board::Esp32).any(|f| f.id.starts_with("s3-")));
     }
 
     #[test]

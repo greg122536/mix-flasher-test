@@ -544,6 +544,184 @@ pub static GUIDES: &[Guide] = &[
         ],
     },
     Guide {
+        id: "s3-push-to-talk",
+        parts: &["INMP441 I2S microphone", "Jumper wires"],
+        steps: &[
+            "Wire the microphone as in the picture: power to 3V3 (never 5V), L/R to GND.",
+            "Plug the USB cable into the S3 and write the project.",
+            "On this computer run listen.py (the project's description says where it is). Hold BOOT and speak; let go to get the words written down.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V only: these pins are damaged by 5 V. Never join 3V3 or 5V straight to GND.", "Record people only if they agree."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("3V3", "INMP441 microphone", "VDD", Color::Red, ""),
+                w("GND", "INMP441 microphone", "GND", Color::Black, ""),
+                w("GND", "INMP441 microphone", "L/R", Color::Black, "picks the left channel"),
+                w("GPIO4", "INMP441 microphone", "SCK", Color::Yellow, ""),
+                w("GPIO5", "INMP441 microphone", "WS", Color::Green, ""),
+                w("GPIO6", "INMP441 microphone", "SD", Color::Blue, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-voice-commands",
+        parts: &["INMP441 I2S microphone", "Jumper wires"],
+        steps: &[
+            "Wire the microphone as in the picture: power to 3V3 (never 5V), L/R to GND.",
+            "Write the project, then open a serial monitor at 115200.",
+            "Type teach 1 lamp and say the word three times when asked. Then say it to change the light.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V only: these pins are damaged by 5 V. Never join 3V3 or 5V straight to GND."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("3V3", "INMP441 microphone", "VDD", Color::Red, ""),
+                w("GND", "INMP441 microphone", "GND", Color::Black, ""),
+                w("GND", "INMP441 microphone", "L/R", Color::Black, "picks the left channel"),
+                w("GPIO4", "INMP441 microphone", "SCK", Color::Yellow, ""),
+                w("GPIO5", "INMP441 microphone", "WS", Color::Green, ""),
+                w("GPIO6", "INMP441 microphone", "SD", Color::Blue, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-voice-recorder",
+        parts: &["INMP441 I2S microphone", "microSD card module (3.3 V) and card (optional)", "Jumper wires"],
+        steps: &[
+            "Wire the microphone as in the picture: power to 3V3 (never 5V), L/R to GND.",
+            "Optional: wire the card module (3.3 V type) and put in a FAT32 card.",
+            "Write the project. Press BOOT to start recording and again to stop.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V only: these pins are damaged by 5 V. Never join 3V3 or 5V straight to GND.", "Record people only if they agree.", "Use a card module made for 3.3 V; a 5 V-only one can damage the S3."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("3V3", "INMP441 microphone", "VDD", Color::Red, ""),
+                w("GND", "INMP441 microphone", "GND", Color::Black, ""),
+                w("GND", "INMP441 microphone", "L/R", Color::Black, "picks the left channel"),
+                w("GPIO4", "INMP441 microphone", "SCK", Color::Yellow, ""),
+                w("GPIO5", "INMP441 microphone", "WS", Color::Green, ""),
+                w("GPIO6", "INMP441 microphone", "SD", Color::Blue, ""),
+                w("3V3", "microSD card module", "VCC", Color::Red, "3.3 V module only"),
+                w("GND", "microSD card module", "GND", Color::Black, ""),
+                w("GPIO10", "microSD card module", "CS", Color::Orange, ""),
+                w("GPIO11", "microSD card module", "MOSI", Color::Purple, ""),
+                w("GPIO12", "microSD card module", "SCK", Color::White, ""),
+                w("GPIO13", "microSD card module", "MISO", Color::Grey, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-gesture-trainer",
+        parts: &["MPU6050 (GY-521) motion sensor", "Jumper wires"],
+        steps: &[
+            "Wire the sensor as in the picture, power from 3V3.",
+            "Write the project, then open a serial monitor at 115200 and follow what it asks: show each movement 5 times.",
+            "Hold the sensor the same way up each time.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V only: these pins are damaged by 5 V. Never join 3V3 or 5V straight to GND."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("3V3", "MPU6050 sensor", "VCC", Color::Red, ""),
+                w("GND", "MPU6050 sensor", "GND", Color::Black, ""),
+                w("GPIO8", "MPU6050 sensor", "SDA", Color::Blue, ""),
+                w("GPIO9", "MPU6050 sensor", "SCL", Color::Yellow, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-i2c-scanner",
+        parts: &["The I2C module to check (3.3 V)", "Jumper wires"],
+        steps: &[
+            "Wire the module as in the picture, power from 3V3.",
+            "Write the project, then open a serial monitor at 115200: it lists what it finds every 3 seconds.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V only: these pins are damaged by 5 V. Never join 3V3 or 5V straight to GND."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("3V3", "I2C module", "VCC", Color::Red, ""),
+                w("GND", "I2C module", "GND", Color::Black, ""),
+                w("GPIO8", "I2C module", "SDA", Color::Blue, ""),
+                w("GPIO9", "I2C module", "SCL", Color::Yellow, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-usb-macro",
+        parts: &["Push button (optional; BOOT works too)", "Jumper wires"],
+        steps: &[
+            "Optional: a push button between GPIO5 and GND.",
+            "Write the project, then plug into the socket marked USB.",
+            "Set the phrase or shortcut in a serial monitor at 115200, then press the button.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "Don\u{2019}t store passwords in it: anyone holding the board can read what it types."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("GPIO5", "Push button", "one leg", Color::Yellow, ""),
+                w("GND", "Push button", "other leg", Color::Black, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-ir-remote",
+        parts: &["IR receiver (VS1838B)", "IR LED", "NPN transistor (2N2222 or S8050)", "1 k\u{3a9} and 100 \u{3a9} resistors", "Breadboard and jumper wires"],
+        steps: &[
+            "Wire the receiver: OUT to GPIO4, power from 3V3.",
+            "Wire the sender: GPIO5 through the 1 k\u{3a9} resistor to the transistor\u{2019}s middle leg (base), emitter to GND, IR LED from 3V3 through 100 \u{3a9} to the collector.",
+            "Write the project and follow the serial monitor at 115200 to learn your remote\u{2019}s buttons.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V only: these pins are damaged by 5 V. Never join 3V3 or 5V straight to GND.", "Check the transistor\u{2019}s legs on its data sheet: E-B-C order differs between makers."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("3V3", "IR receiver", "VCC", Color::Red, ""),
+                w("GND", "IR receiver", "GND", Color::Black, ""),
+                w("GPIO4", "IR receiver", "OUT", Color::Yellow, ""),
+                w("GPIO5", "1k resistor", "one end", Color::Green, ""),
+                link("1k resistor", "other end", "Transistor", "base", Color::Green, ""),
+                w("GND", "Transistor", "emitter", Color::Black, ""),
+                w("3V3", "100R resistor", "one end", Color::Red, ""),
+                link("100R resistor", "other end", "IR LED", "long leg (+)", Color::Red, ""),
+                link("IR LED", "short leg (\u{2212})", "Transistor", "collector", Color::Blue, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-pin-meter",
+        parts: &["Jumper wires (probes)"],
+        steps: &[
+            "Join your circuit\u{2019}s GND to the board\u{2019}s GND first.",
+            "Use GPIO1, 2, 4, 5, 6 and 7 as probe wires.",
+            "Write the project and watch the serial monitor at 115200.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "0 to 3.3 V only. Never touch a probe to 5 V, 12 V, mains or a car battery: it would destroy the board."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("GND", "Your circuit", "GND", Color::Black, "join the grounds first"),
+                w("GPIO1", "Probe 1", "tip", Color::Yellow, ""),
+                w("GPIO2", "Probe 2", "tip", Color::Green, ""),
+                w("GPIO4", "Probe 3", "tip", Color::Blue, ""),
+                w("GPIO5", "Probe 4", "tip", Color::White, ""),
+                w("GPIO6", "Probe 5", "tip", Color::Orange, ""),
+                w("GPIO7", "Probe 6", "tip", Color::Purple, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "s3-serial-bridge",
+        parts: &["Jumper wires to the other device"],
+        steps: &[
+            "Join the two GNDs.",
+            "GPIO17 to the other device\u{2019}s RX, GPIO18 to its TX (crossed over).",
+            "Write the project and open a serial monitor; BOOT changes the speed.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V serial only: not RS-232 and not 5 V devices without a level shifter."],
+        layouts: &[
+            Layout { boards: &[Board::Esp32S3], wires: &[
+                w("GND", "Other device", "GND", Color::Black, ""),
+                w("GPIO17", "Other device", "RX", Color::Yellow, "S3 sends"),
+                w("GPIO18", "Other device", "TX", Color::Green, "S3 receives"),
+            ] },
+        ],
+    },
+    Guide {
         id: "uno-wall-wire-finder",
         parts: &["10 cm piece of solid wire (the sensing antenna)", "10 megohm resistor", "Breadboard and jumper wires"],
         steps: &[
@@ -1001,7 +1179,8 @@ mod tests {
     }
 
     fn pin_name(n: &str) -> bool {
-        matches!(n, "LED" | "LEDS" | "BUTTON" | "BUTTONS" | "BUZZER" | "TRIG" | "ECHO" | "SEG" | "SW" | "PADS" | "GREEN" | "RED" | "LIGHT") || n.ends_with("_PIN")
+        matches!(n, "LED" | "LEDS" | "BUTTON" | "BUTTONS" | "BUZZER" | "TRIG" | "ECHO" | "SEG" | "SW" | "PADS" | "GREEN" | "RED" | "LIGHT" | "PINS" | "IN" | "OUT")
+            || ["_PIN", "_SCK", "_WS", "_SD", "_CS", "_MOSI", "_MISO"].iter().any(|s| n.ends_with(s))
     }
 
     /// The pin numbers a sketch uses: named constants, `#define`s and the usual library calls.
@@ -1034,7 +1213,7 @@ mod tests {
                     }
                 }
             }
-            if let Some(rest) = ["const byte ", "const int ", "const uint8_t "].iter().find_map(|p| code.strip_prefix(p)) {
+            if let Some(rest) = ["const byte ", "const int ", "const uint8_t ", "static const int "].iter().find_map(|p| code.strip_prefix(p)) {
                 let rest = rest.trim_end_matches(';');
                 if let Some((name, list)) = rest.split_once('=').filter(|(n, _)| n.contains('[')) {
                     if pin_name(name.split('[').next().unwrap_or("").trim()) {
@@ -1050,7 +1229,7 @@ mod tests {
                     }
                 }
             }
-            for (call, args) in [("lcd(", 6), ("MFRC522 rfid(", 2), ("LedControl lc(", 3), ("dht(", 1), ("IrReceiver.begin(", 1), (".attach(", 1), ("analogRead(", 1)] {
+            for (call, args) in [("lcd(", 6), ("MFRC522 rfid(", 2), ("LedControl lc(", 3), ("dht(", 1), ("IrReceiver.begin(", 1), (".attach(", 1), ("analogRead(", 1), ("Wire.begin(", 2), ("SERIAL_8N1, ", 2)] {
                 for (at, _) in code.match_indices(call) {
                     let inner = code[at + call.len()..].split(')').next().unwrap_or("");
                     // A5 is left unconnected on purpose: its noise seeds the random numbers.
@@ -1081,7 +1260,9 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                assert_eq!(in_guide, pins_in(files[0].body, *b), "{} on {b:?}: the guide (left) and the sketch (right) disagree", f.id);
+                // The sketch and its own headers; the board's light is built in, not wired.
+                let source: String = files.iter().filter(|s| (s.path.ends_with(".ino") || s.path.ends_with(".h")) && !s.path.ends_with("board_light.h")).map(|s| s.body).collect::<Vec<_>>().join("\n");
+                assert_eq!(in_guide, pins_in(&source, *b), "{} on {b:?}: the guide (left) and the sketch (right) disagree", f.id);
                 checked += 1;
             }
         }
