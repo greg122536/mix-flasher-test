@@ -139,7 +139,7 @@ pub fn copy_to_drive(file: &Path, mount: &Path, name: &str) -> io::Result<()> {
     }
     // What's copied may come from a project nobody checked: never follow a link (it could point
     // at your own files), only an ordinary file, and not too big for a board.
-    let mut src = fs::OpenOptions::new().read(true).custom_flags(libc_o_nofollow()).open(file)?;
+    let mut src = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(file)?;
     let meta = src.metadata()?;
     if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
         return Err(bad("it isn't an ordinary file of a sensible size"));
@@ -156,11 +156,6 @@ pub fn copy_to_drive(file: &Path, mount: &Path, name: &str) -> io::Result<()> {
     // A Pico restarts as soon as the last block lands, so the sync can fail: that's success.
     let _ = f.sync_all();
     Ok(())
-}
-
-/// `O_NOFOLLOW` on Linux (all the architectures Mix Flasher builds for).
-const fn libc_o_nofollow() -> i32 {
-    0o400_000
 }
 
 fn fail(board: Board, what: &str, output: &str) -> String {
@@ -504,13 +499,18 @@ pub fn run(board: Board, ops: &[Op], host: &mut dyn Host) -> Result<(), String> 
 fn loose_sketch(ino: &Path) -> Result<PathBuf, String> {
     let stem = ino.file_stem().map(|s| install::safe_name(&s.to_string_lossy())).ok_or("That sketch has no name.")?;
     let from = ino.parent().ok_or("That sketch has no folder.")?;
-    let to = from.join(".mix-flasher-sketch").join(&stem);
+    // A downloaded project can ship links: never follow one out of its own folder.
+    let work = from.join(".mix-flasher-sketch");
+    if fs::symlink_metadata(&work).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::remove_file(&work).map_err(|e| format!("Couldn't remove the link {}: {e}", work.display()))?;
+    }
+    let to = work.join(&stem);
     let _ = fs::remove_dir_all(&to);
     fs::create_dir_all(&to).map_err(|e| format!("Couldn't make {}: {e}", to.display()))?;
     fs::copy(ino, to.join(format!("{stem}.ino"))).map_err(|e| format!("Couldn't copy the sketch: {e}"))?;
     for e in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
         let p = e.path();
-        if p.is_file() && p.extension().is_some_and(|x| x == "h" || x == "c" || x == "cpp" || x == "hpp") {
+        if e.file_type().is_ok_and(|t| t.is_file()) && p.extension().is_some_and(|x| x == "h" || x == "c" || x == "cpp" || x == "hpp") {
             if let Some(n) = p.file_name() {
                 fs::copy(&p, to.join(n)).map_err(|e| format!("Couldn't copy {}: {e}", p.display()))?;
             }
@@ -545,8 +545,8 @@ fn check_project(dir: &Path) -> Result<(), String> {
             let name = e.file_name().to_string_lossy().into_owned();
             if ft.is_dir() && depth < 6 && !name.starts_with('.') && name != "node_modules" {
                 walk(&p, depth + 1, out, root);
-            } else if ft.is_file() && (name == "platformio.ini" || name.ends_with(".py") || name.ends_with(".sh")) {
-                if let Ok(t) = fs::read_to_string(&p) {
+            } else if ft.is_file() && (name.ends_with(".ini") || name.ends_with(".py") || name.ends_with(".sh")) {
+                if let Ok(t) = fs::read(&p).map(|b| String::from_utf8_lossy(&b).into_owned()) {
                     out.push((p.strip_prefix(root).unwrap_or(&p).display().to_string(), t));
                 }
             }
@@ -634,6 +634,17 @@ fn wait_for(host: &dyn Host, labels: &[&str], max: Duration) -> Option<PathBuf> 
     }
 }
 
+/// Where a download is collected before it gets its real name. Without a SHA-256 to check the
+/// result, anything left there by an earlier try is thrown away: it may be a different file.
+#[must_use]
+pub fn part_file(to: &Path, sha: Option<&str>) -> PathBuf {
+    let part = to.with_extension("part");
+    if sha.is_none() {
+        let _ = fs::remove_file(&part);
+    }
+    part
+}
+
 fn download(host: &mut dyn Host, what: &str, url: &str, sha: Option<&str>, size: Option<u64>, to: &Path) -> Result<(), String> {
     let good = |p: &Path| -> bool {
         let size_ok = size.is_none_or(|s| fs::metadata(p).map(|m| m.len() == s).unwrap_or(false));
@@ -649,7 +660,7 @@ fn download(host: &mut dyn Host, what: &str, url: &str, sha: Option<&str>, size:
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let part = to.with_extension("part");
+    let part = part_file(to, sha);
     let args: Vec<String> = ["-fL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-o", &part.display().to_string(), url].iter().map(|s| (*s).to_string()).collect();
     let (code, out) = host.exec("curl", &args, None).map_err(|e| format!("Couldn't start curl: {e}"))?;
     if code != 0 {
@@ -881,4 +892,70 @@ mod tests {
         assert!(!to.join("other.ino").exists(), "other sketches stay out");
         fs::remove_dir_all(&d).unwrap();
     }
+
+    /// Runs on arm64 too in CI, where the flag has a different number.
+    #[test]
+    fn a_link_is_never_copied_onto_a_board() {
+        let d = std::env::temp_dir().join(format!("mf-nofollow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("drive")).unwrap();
+        fs::write(d.join("private"), "secret").unwrap();
+        std::os::unix::fs::symlink(d.join("private"), d.join("code.py")).unwrap();
+        assert!(copy_to_drive(&d.join("code.py"), &d.join("drive"), "code.py").is_err());
+        assert!(!d.join("drive/code.py").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+
+    #[test]
+    fn a_sketch_folder_with_links_cant_reach_outside_it() {
+        use std::os::unix::fs::symlink;
+        let d = std::env::temp_dir().join(format!("mf-sketchlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let proj = d.join("proj");
+        let mine = d.join("mine/blink");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("precious"), "keep").unwrap();
+        fs::write(d.join("mine/secret"), "key").unwrap();
+        fs::write(proj.join("blink.ino"), "void setup(){}").unwrap();
+        // A project that ships a link where the working folder goes, and one posing as a header.
+        symlink(d.join("mine"), proj.join(".mix-flasher-sketch")).unwrap();
+        symlink(d.join("mine/secret"), proj.join("config.h")).unwrap();
+        let to = loose_sketch(&proj.join("blink.ino"));
+        assert!(mine.join("precious").exists(), "a folder outside the project was deleted");
+        assert!(!d.join("mine/blink/blink.ino").exists(), "written outside the project");
+        if let Ok(to) = to {
+            assert!(!to.join("config.h").exists(), "a linked file was copied into the build");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unchecked_download_never_carries_on_from_an_old_part_file() {
+        let d = std::env::temp_dir().join(format!("mf-part-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let to = d.join("latest.iso");
+        let part = d.join("latest.part");
+        fs::write(&part, "half of something else").unwrap();
+        assert_eq!(part_file(&to, None), part);
+        assert!(!part.exists(), "it would be joined onto the new download");
+        // With a SHA-256 the joined file is checked, so carrying on is safe.
+        fs::write(&part, "half").unwrap();
+        assert_eq!(part_file(&to, Some("abc")), part);
+        assert!(part.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+
+    #[test]
+    fn every_settings_file_of_a_project_is_read_before_writing() {
+        let d = std::env::temp_dir().join(format!("mf-extracfg-{}", std::process::id()));
+        fs::create_dir_all(d.join("conf")).unwrap();
+        fs::write(d.join("platformio.ini"), "[platformio]\nextra_configs = conf/more.ini\n").unwrap();
+        fs::write(d.join("conf/more.ini"), "[env:x]\nupload_protocol = custom\nupload_command = avrdude -U lock:w:0:m\n").unwrap();
+        assert!(check_project(&d).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }

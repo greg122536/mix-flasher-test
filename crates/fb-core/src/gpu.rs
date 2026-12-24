@@ -123,8 +123,8 @@ pub fn rom_info(data: &[u8]) -> Result<RomInfo, String> {
     loop {
         let p = pcir_at(o).ok_or("The BIOS file's images don't chain together: it's damaged or cut short.")?;
         let len = usize::from(u16le(p + 0x10).ok_or("cut short")?) * 512;
-        let code_type = data[p + 0x14];
-        let last = data[p + 0x15] & 0x80 != 0;
+        let code_type = *data.get(p + 0x14).ok_or("cut short")?;
+        let last = data.get(p + 0x15).ok_or("cut short")? & 0x80 != 0;
         if len == 0 || o + len > data.len() {
             return Err("The BIOS file is cut short.".into());
         }
@@ -219,10 +219,15 @@ pub fn list_command(card: &Card) -> Vec<String> {
 #[must_use]
 pub fn backup_command(card: &Card, index: u32, base: &Path, uid: u32) -> Vec<String> {
     let save = match card.vendor {
-        NVIDIA => r#"nvflash --index="$1" --save "$2.$i""#,
-        _ => r#"amdvbflash -s "$1" "$2.$i""#,
+        NVIDIA => r#"nvflash --index="$1" --save "$t/rom.$i""#,
+        _ => r#"amdvbflash -s "$1" "$t/rom.$i""#,
     };
-    let script = format!(r#"set -e; umask 077; for i in 1 2 3; do {save}; done; chown "$3" "$2".1 "$2".2 "$2".3"#);
+    // Root never writes or changes owners inside the user's folder: a link planted there would
+    // send that to any file on the system. The tool saves into a folder only root can reach, and
+    // the copy out is made with the user's own rights.
+    let script = format!(
+        r#"set -e; umask 077; t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; for i in 1 2 3; do {save}; setpriv --reuid="$3" --regid="$(id -g "$3")" --clear-groups sh -c 'umask 077; rm -f "$1"; set -C; cat > "$1"' sh "$2.$i" < "$t/rom.$i"; done"#
+    );
     vec!["pkexec".into(), "bash".into(), "-c".into(), script, "mix-flasher-gpu".into(), index.to_string(), base.display().to_string(), uid.to_string()]
 }
 
@@ -428,4 +433,58 @@ mod tests {
         assert_eq!(cards[0].smi_id(), "00000000:01:00.0");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn a_header_at_the_very_end_of_a_file_is_refused_not_a_crash() {
+        // The PCIR block's length field fits, its last bytes don't.
+        let mut d = vec![0u8; 512];
+        d[0] = 0x55;
+        d[1] = 0xAA;
+        d[0x18..0x1A].copy_from_slice(&(512u16 - 0x12).to_le_bytes());
+        let p = 512 - 0x12;
+        d[p..p + 4].copy_from_slice(b"PCIR");
+        d[p + 4..p + 6].copy_from_slice(&NVIDIA.to_le_bytes());
+        d[p + 0x10..p + 0x12].copy_from_slice(&1u16.to_le_bytes());
+        assert!(rom_info(&d).is_err());
+    }
+
+    /// Runs the real backup script as root with a stand-in nvflash, after planting a link where
+    /// the first read goes: the file it points at must not change hands or contents.
+    #[test]
+    fn a_planted_link_cant_turn_the_backup_into_root_access() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = std::env::temp_dir().join(format!("mf-gpu-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("bin")).unwrap();
+        if std::fs::metadata(&tmp).unwrap().uid() != 0 {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return; // needs root, as pkexec gives
+        }
+        let user = 65534;
+        let fake = tmp.join("bin/nvflash");
+        std::fs::write(&fake, "#!/bin/sh\necho ROM > \"$3\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let victim = tmp.join("shadow");
+        std::fs::write(&victim, "secret").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mine = tmp.join("backups");
+        std::fs::create_dir(&mine).unwrap();
+        std::os::unix::fs::chown(&mine, Some(user), Some(user)).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let base = mine.join(".reading-1");
+        std::os::unix::fs::symlink(&victim, mine.join(".reading-1.1")).unwrap();
+
+        let cmd = backup_command(&card(), 0, &base, user);
+        let path = format!("{}:{}", tmp.join("bin").display(), std::env::var("PATH").unwrap());
+        let _ = std::process::Command::new(&cmd[1]).args(&cmd[2..]).env("PATH", path).output().unwrap();
+
+        let m = std::fs::metadata(&victim).unwrap();
+        assert_eq!(m.uid(), 0, "root's file was handed to the user");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "secret", "root's file was overwritten");
+        let second = std::fs::metadata(mine.join(".reading-1.2")).unwrap();
+        assert_eq!((second.uid(), second.mode() & 0o777), (user, 0o600), "the reads are the user's, and private");
+        assert_eq!(std::fs::read_to_string(mine.join(".reading-1.2")).unwrap(), "ROM\n");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
 }

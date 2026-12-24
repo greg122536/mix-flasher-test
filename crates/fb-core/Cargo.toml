@@ -14,3 +14,4 @@ md-5 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 sha1 = "0.10"
+libc = "0.2"

@@ -1041,7 +1041,7 @@ pub(crate) fn download(tx: &mpsc::Sender<Msg>, url: &str, sha: Option<&str>, to:
         .output()
         .ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).next_back());
-    let part = to.with_extension("part");
+    let part = runner::part_file(to, sha);
     let mut child = std::process::Command::new("curl")
         .args(["-sS", "-fL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-C", "-", "-o"])
         .arg(&part)

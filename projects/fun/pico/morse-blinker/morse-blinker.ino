@@ -1,4 +1,4 @@
-// Morse code blinker: type a message in Mix Flasher's serial box and the LED blinks it.
+// Morse code blinker: type a message in a serial monitor (for example: arduino-cli monitor -p /dev/ttyACM0) and the LED blinks it.
 #include <Arduino.h>
 const char *const CODES[26] = {".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..", ".---",
   "-.-", ".-..", "--", "-.", "---", ".--.", "--.-", ".-.", "...", "-", "..-", "...-", ".--", "-..-", "-.--", "--.."};

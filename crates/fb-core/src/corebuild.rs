@@ -239,6 +239,10 @@ pub fn check_output(built: &[u8], backup: &[u8], picture: bool, contents: &str) 
     if !crate::bios::has_descriptor(built) {
         return Err("The new image has no flash descriptor; it can't be used.".into());
     }
+    // The first 4 KiB hold the region table and access rights, whatever that table says of itself.
+    if built.get(..4096) != backup.get(..4096) {
+        return Err("The flash descriptor in the new image isn't exactly the one from your backup; it can't be used.".into());
+    }
     for (n, what) in [(0, "flash descriptor"), (2, "Intel ME"), (3, "network firmware")] {
         match (region(built, n), region(backup, n)) {
             (Some(a), Some(b)) if a == b && built[a.clone()] == backup[b.clone()] => {}
@@ -372,4 +376,24 @@ mod tests {
         assert_eq!(used.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn the_descriptor_is_compared_even_when_it_describes_itself_badly() {
+        // A descriptor whose own region entry makes no sense must not switch the comparison off.
+        let mut backup = vec![0xffu8; 8192];
+        backup[0x10..0x14].copy_from_slice(&[0x5a, 0xa5, 0xf0, 0x0f]);
+        backup[0x14..0x18].copy_from_slice(&0x0004_0000u32.to_le_bytes()); // region table at 0x40
+        for n in 0..4 {
+            backup[0x40 + 4 * n..0x44 + 4 * n].copy_from_slice(&0x0000_7fffu32.to_le_bytes()); // unused
+        }
+        assert!(check_output(&backup, &backup, false, "").is_ok());
+        let mut built = backup.clone();
+        built[0x40..0x44].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // rewritten region table
+        built[0x60] = 0; // and the access rights
+        assert!(check_output(&built, &backup, false, "").is_err());
+        let mut built = backup.clone();
+        built[0x60] = 0;
+        assert!(check_output(&built, &backup, false, "").is_err());
+    }
+
 }

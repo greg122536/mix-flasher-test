@@ -85,7 +85,8 @@ pub fn argv(target: &str, words: &[&str]) -> Result<Vec<String>, String> {
 pub fn run(target: &str, words: &[&str]) -> Result<String, String> {
     let a = argv(target, words)?;
     let out = Command::new(&a[0]).args(&a[1..]).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't start ssh: {e}"))?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // The Pi's tools may colour their output: shown as plain text.
+    let text = crate::output::strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
     if out.status.success() {
         return Ok(text);
     }
@@ -132,7 +133,8 @@ pub fn send_image(target: &str, file: &Path, sha256: &str, mut sent: impl FnMut(
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let got = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
     if !out.status.success() {
-        return Err(format!("Sending to the Pi failed: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")));
+        let err = crate::output::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        return Err(format!("Sending to the Pi failed: {}", err.lines().last().unwrap_or("")));
     }
     if got != sha256.to_lowercase() {
         return Err("The copy on the Pi doesn't match (it was changed on the way). Try again.".into());

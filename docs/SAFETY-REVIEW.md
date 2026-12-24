@@ -76,6 +76,18 @@ Everything from outside was treated as hostile: the network, downloads, boards, 
 | A built coreboot image could carry a different descriptor or ME, or lose the network address | The computer won't start, the ME region changes, or the network card loses its address | Descriptor protection left as it was; the built image must keep the backup's descriptor, ME and network firmware byte for byte, or it's refused; it still goes through the normal write checks and typed FLASH |
 | A shared coreboot setup could carry risky settings | Someone shares a setup that unlocks or changes the chip | A setup holds only three choices, checked against the list; anything else is refused |
 | Your backup copied into the build folder | Left behind with your network address and serials | Private files, deleted as soon as the build ends |
+| The graphics BIOS backup (root) saved and changed the owner of files inside your own folder | A program running as you puts a link where the first read goes; after you enter your password, a system file such as the password list becomes yours | Root saves into a folder only it can reach; the copy into your folder is made with your own rights, and root no longer changes any owner |
+| The last-gate check could be passed by writing an option differently | `--programmer=internal`, `-pinternal`, `-fw`, `--forc`, `-qF`, `-Ulfuse:w:...`, `sudo -u root ...`, `env`/`timeout`/`sh -c` in front, or a burn command next to `summary` | Options are read the way each tool reads them; commands run through another program are checked too |
+| A PlatformIO project could hide fuse or lock settings from the check | `name: value` instead of `=`, a value carried onto the next line, or settings moved to another file with `extra_configs` | The settings are read as PlatformIO reads them, every `.ini` file is checked, and extra files the check can't read are refused |
+| A sketch folder with links was followed | A link in a project deletes a folder outside it, or copies one of your files into the firmware | Links are removed or skipped |
+| Links were followed on arm64 and 32-bit ARM | The "don't follow links" flag was a number that means something else there, so a project's link could copy your file onto a board | The system's own constant is used |
+| A crafted graphics BIOS file crashed the app | Opening it closes Mix Flasher | Every read of the file is checked |
+| A USB drive's name or a board's serial number was read as text markup | A crafted device blanks or restyles its own line, for example to hide why a drive isn't offered | Shown as plain text |
+| An unchecked download carried on from an old part file | Two different images with the same name are joined into one and written to a drive | Without a SHA-256 the old part is thrown away first |
+| The built coreboot descriptor was compared only if it described itself sensibly | An image with an odd descriptor changes the region table or access rights unnoticed | The first 4 KiB are always compared byte for byte |
+| The Pi helper set its clock from a job before checking it | A job that is then refused still moves the Pi's clock | Checked first; a refused job changes nothing |
+| Keys typed all at once got more than five guesses at the start code | A keyboard that types very fast keeps guessing within one read | Guessing stops at the fifth wrong code |
+| The overnight test's hours box was pasted into a program | Someone allowed to start the workflow runs commands in it | Passed as a number |
 
 Still to do, can't be fixed from here:
 

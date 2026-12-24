@@ -333,7 +333,7 @@ fn device_row(d: &devices::Device) -> gtk::Widget {
     if let Some(s) = &d.serial {
         sub.push_str(&format!(" · serial {s}"));
     }
-    let row = adw::ActionRow::builder().title(d.known.name).subtitle(&sub).build();
+    let row = adw::ActionRow::builder().use_markup(false).title(d.known.name).subtitle(&sub).build();
     let (icon, tip) = if d.accessible { ("emblem-ok-symbolic", "Ready") } else { ("dialog-warning-symbolic", "Needs the permission: in Setup, tick \u{201c}Permission for your boards and programmer\u{201d} and press Install selected") };
     let img = gtk::Image::from_icon_name(icon);
     img.set_tooltip_text(Some(tip));
@@ -346,7 +346,7 @@ fn drive_row(d: &disks::Disk) -> gtk::Widget {
         Some(why) => format!("{} · {} · Not offered: {}", d.path(), d.size_text(), why),
         None => format!("{} · {} · Can take an OS image", d.path(), d.size_text()),
     };
-    let row = adw::ActionRow::builder().title(&d.model).subtitle(&sub).build();
+    let row = adw::ActionRow::builder().use_markup(false).title(&d.model).subtitle(&sub).build();
     if d.blocked.is_some() {
         row.add_css_class("dim-label");
         row.add_suffix(&gtk::Image::from_icon_name("action-unavailable-symbolic"));
@@ -439,7 +439,7 @@ fn fill(list: &gtk::ListBox, rows: Vec<gtk::Widget>, empty: &str) {
         list.remove(&c);
     }
     if rows.is_empty() && !empty.is_empty() {
-        let r = adw::ActionRow::builder().title(empty).build();
+        let r = adw::ActionRow::builder().use_markup(false).title(empty).build();
         r.add_css_class("dim-label");
         list.append(&r);
     }
@@ -475,4 +475,19 @@ fn column(parts: &[gtk::Widget]) -> gtk::Widget {
     }
     let clamp = adw::Clamp::builder().maximum_size(760).child(&b).build();
     gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build().upcast()
+}
+
+#[cfg(test)]
+mod markup_tests {
+    /// Rows read their title and subtitle as markup unless told not to. The ones here show names
+    /// that come from whatever is plugged in (a USB stick's model, a board's serial number).
+    #[test]
+    fn rows_showing_names_from_hardware_dont_read_them_as_markup() {
+        let src = include_str!("main.rs");
+        let src = &src[..src.find("mod markup_tests").unwrap()];
+        for chain in src.split("ActionRow::builder()").skip(1) {
+            let chain = &chain[..chain.find(".build()").unwrap()];
+            assert!(chain.contains("use_markup(false)"), "markup is read in: ActionRow::builder(){chain}");
+        }
+    }
 }

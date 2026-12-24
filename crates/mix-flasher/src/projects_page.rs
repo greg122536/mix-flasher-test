@@ -690,7 +690,11 @@ impl ProjectsPage {
             self.queue_list.append(&row);
         }
         self.write.set_sensitive(!items.is_empty() && !st.running);
-        self.write.set_label(&format!("Write to the {}", board.name()));
+        // Short on the button (long names pushed the page wider than the window); full in the tooltip.
+        let name = board.name();
+        let short = name.split(" (").next().unwrap_or(name);
+        self.write.set_label(&format!("Write to the {short}"));
+        self.write.set_tooltip_text(Some(&format!("Write to the {name}")));
     }
 
     fn refresh_online(self: &Rc<Self>) {

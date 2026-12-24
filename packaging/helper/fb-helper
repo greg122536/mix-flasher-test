@@ -390,7 +390,7 @@ def wait_for_start(job):
                     for i in range(0, len(data) - size + 1, size):
                         _, _, kind, code, value = struct.unpack_from("llHHi", data, i)
                         typed = entry.key(code) if kind == 1 and value == 1 else None
-                        if typed is None:
+                        if typed is None or job.get("wrong", 0) >= MAX_WRONG_CODES:
                             continue
                         if code_ok(job, typed):
                             return True
@@ -453,12 +453,14 @@ def job_load(text):
     now = time.time()
     raw = json.loads(text)
     created = raw.get("created")
-    if type(created) is int and now < created:
+    ahead = type(created) is int and now < created
+    if ahead:
+        now = created
+    job = check_job(raw, now)  # checked first: a refused job changes nothing
+    if ahead:
         # A Pi with no network has no idea of the date: take it from the computer loading the job.
         subprocess.run(["date", "-s", f"@{created}"], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["fake-hwclock", "save"], check=False)
-        now = created
-    job = check_job(raw, now)
     model = r("/proc/device-tree/model")
     if job["method"] == "code" and ("Zero" in model or "Compute Module" in model):
         raise ValueError("this Pi has no free USB port for a keyboard: use the button")

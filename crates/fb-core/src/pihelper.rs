@@ -610,4 +610,53 @@ print("OK")
         let out = c.wait_with_output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("OK"), "{}", String::from_utf8_lossy(&out.stderr));
     }
+
+    /// Attacks on the helper: a job that's refused must change nothing (not even the Pi's clock),
+    /// and keys typed all at once must not buy extra guesses at the start code.
+    #[test]
+    fn the_agent_holds_up_against_bad_jobs_and_fast_typing() {
+        if Command::new("python3").arg("-V").output().is_err() {
+            return;
+        }
+        let code = r#"
+import sys, types, os, json, struct, tempfile
+m = types.ModuleType("fbh"); exec(compile(sys.stdin.read(), "fb-helper", "exec"), m.__dict__)
+now = 1000
+d = tempfile.mkdtemp()
+m.JOB, m.STATE = d + "/job.json", d + "/state"
+m.config = lambda: {"kind": "carries"}
+ran = []
+m.subprocess = types.SimpleNamespace(run=lambda a, **k: ran.append(a[0]), DEVNULL=None)
+m.os.system = lambda c: 0
+for bad in [{"version": 1, "created": 4000000000}, {"version": 9, "created": 4000000000}]:
+    try:
+        m.job_load(json.dumps(bad)); raise SystemExit("loaded " + str(bad))
+    except ValueError:
+        pass
+assert ran == [], "a refused job set the clock: %s" % ran
+
+# Twenty wrong codes and then the right one arrive in a single read.
+job = {"created": now, "expires": now + 1000, "method": "code", "salt": "s", "wrong": 0,
+       "code_sha256": __import__("hashlib").sha256(b"s777777").hexdigest()}
+def keys(text):
+    codes = [2 + "1234567890".index(c) for c in text] + [28]
+    return b"".join(struct.pack("llHHi", 0, 0, 1, c, 1) for c in codes)
+typed = keys("1") * 20 + keys("777777")
+m.load_job = lambda: job
+m.save_job = lambda j: None
+m.keyboards = lambda: [99]
+m.select = types.SimpleNamespace(select=lambda f, w, x, t: (f, [], []))
+m.os.read = lambda fd, n: typed
+m.os.close = lambda fd: None
+m.time = types.SimpleNamespace(time=lambda: now, monotonic=lambda: 0.0, sleep=lambda s: None)
+assert m.wait_for_start(job) is False, "started after too many wrong codes"
+assert job["wrong"] == m.MAX_WRONG_CODES, job["wrong"]
+print("OK")
+"#;
+        let mut c = Command::new("python3").args(["-I", "-c", code]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(crate::helper::AGENT.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("OK"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
 }

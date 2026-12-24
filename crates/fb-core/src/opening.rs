@@ -284,7 +284,7 @@ pub fn load(dir: &Path) -> Result<Vec<Record>, String> {
     // O_NOFOLLOW: a link put there after the check isn't followed either.
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(0o400_000)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
         .and_then(|f| f.take(BIGGEST).read_to_string(&mut text))
         .map_err(|e| format!("Couldn\u{2019}t read {}: {e}", path.display()))?;

@@ -148,3 +148,92 @@ fn stress_hours_of_sensing() {
     }
     eprintln!("{:.1} simulated hours, {} stops learned", now / 3600.0, learner.stops.len());
 }
+
+/// Binary and tool-output parsers: valid-looking headers with random damage.
+#[test]
+#[ignore = "long: overnight test"]
+fn stress_binary_readers_never_panic() {
+    let mut r = Rng(seed() ^ 0x5EC);
+    let end = Instant::now() + budget();
+    let marks: [&[u8]; 6] = [&[0x55, 0xAA], b"PCIR", &[0x5a, 0xa5, 0xf0, 0x0f], &[0x55, 0x46, 0x32, 0x0a], &[0xe9], &[0xff; 16]];
+    let words = ["<", ">", "0", "1", "[", "]", ":", "=", "-", ".", "(", ")", "\"", "{", "}", ",", "W25Q", "MX25", "Found", "flash chip", "kB", "MB", "B", "sha256", "name", "http://", "https://", "/", "01:00.0", "W", "MHz", "é", "%", "Chip is ESP32-S3", "flash size", "download_url", "digest", "assets", "tag_name"];
+    let mut rounds = 0u64;
+    while Instant::now() < end {
+        rounds += 1;
+        let size = [64, 512, 1024, 4096, 8192][r.below(5)];
+        let mut d = if r.below(2) == 0 { vec![0u8; size] } else { r.bytes(size) };
+        d.resize(size, 0);
+        for _ in 0..r.below(12) {
+            let m = marks[r.below(marks.len())];
+            let at = if r.below(2) == 0 { [0, 0x10, 0x18, 0x40, 512][r.below(5)] } else { r.below(size) };
+            for (i, b) in m.iter().enumerate() {
+                if at + i < d.len() {
+                    d[at + i] = *b;
+                }
+            }
+        }
+        for _ in 0..r.below(40) {
+            let at = r.below(size);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                d[at] = r.next() as u8;
+            }
+        }
+        if size >= 512 && r.below(2) == 0 {
+            // An option ROM whose header points somewhere near the end.
+            d[0] = 0x55;
+            d[1] = 0xAA;
+            let p = size.min(0x10000) - 4 - r.below(64.min(size - 4));
+            #[allow(clippy::cast_possible_truncation)]
+            d[0x18..0x1A].copy_from_slice(&(p as u16).to_le_bytes());
+            d[p..p + 4].copy_from_slice(b"PCIR");
+            if p + 6 <= d.len() {
+                d[p + 4..p + 6].copy_from_slice(&crate::gpu::NVIDIA.to_le_bytes());
+            }
+        }
+        let _ = crate::gpu::rom_info(&d);
+        for n in 0..6 {
+            if let Some(x) = crate::corebuild::region(&d, n) {
+                assert!(x.end <= d.len());
+            }
+        }
+        let _ = crate::corebuild::check_output(&d, &d, true, "");
+        let _ = crate::bios::me_region_empty(&d);
+        let _ = crate::bios::check_image(&d, d.len() as u64);
+        let _ = crate::ruview::image_header(&d);
+        let _ = crate::install::check_esp_image(&d, crate::connect::Board::Esp32S3);
+        let _ = crate::wire::cobs_decode(&d);
+        let _ = crate::wire::Deframer::default().push(&d);
+        assert_eq!(crate::wire::cobs_decode(&crate::wire::cobs_encode(&d)).as_deref(), Some(d.as_slice()));
+
+        let t = r.text(&words, 12);
+        let _ = crate::corebuild::Setup::from_json(&t);
+        let _ = crate::gpu::nvflash_index(&t, "0000:01:00.0");
+        let _ = crate::gpu::amdvbflash_index(&t, "0000:01:00.0");
+        let _ = crate::gpu::parse_power(&t);
+        let _ = crate::bios::chip_from_marking(&t);
+        let _ = crate::bios::parse_probe(&t);
+        let _ = crate::ruview::parse_board(&t);
+        let _ = crate::ruview::parse_sums(&t);
+        let pw: String = t.chars().take(r.below(70)).collect();
+        let _ = crate::ruview::node_nvs(&pw, &t, 1, std::net::Ipv4Addr::LOCALHOST);
+        for site in crate::online::Site::ALL {
+            let _ = crate::online::parse_search(site, &t);
+            let _ = crate::online::parse_release(site, &t);
+        }
+        let _ = crate::online::pio_envs(&t);
+        let _ = crate::lan::parse_ip_neigh(&t);
+        let _ = crate::lan::parse_proc_arp(&t);
+        let _ = crate::lan::parse_routes(&t);
+        let _ = crate::output::strip_ansi(&t);
+        let _ = crate::output::error_lines(&t);
+        let _ = crate::install::parse_flash_size(&t);
+        let _ = crate::smarthome::identify(&t);
+        crate::opening::read_line(&mut crate::opening::Seen::default(), &t);
+        let _ = crate::spaces::valid_name(&t);
+        let _ = crate::oslist::pick_bsd(&t, "*.iso");
+        let _ = crate::oslist::newest_folder(&t);
+    }
+    eprintln!("{rounds} rounds of damaged binaries");
+    assert!(rounds > 0);
+}

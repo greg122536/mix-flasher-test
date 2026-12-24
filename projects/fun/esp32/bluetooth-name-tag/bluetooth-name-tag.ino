@@ -1,5 +1,5 @@
 // Bluetooth name tag: the board shows up in your phone's Bluetooth list with a name you pick.
-// Type a new name in Mix Flasher's serial box (115200) and press Enter. Saved on the board.
+// Type a new name in a serial monitor at 115200 (for example: arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200) and press Enter. Saved on the board.
 // Works with the ESP32 board package 3.x (BLEDevice) and 4.x (the new BLE library).
 #include <Preferences.h>
 #include "board_light.h"

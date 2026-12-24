@@ -184,6 +184,7 @@ dependencies = [
  "fatfs",
  "flate2",
  "font8x8",
+ "libc",
  "md-5",
  "serde_json",
  "sha1",
