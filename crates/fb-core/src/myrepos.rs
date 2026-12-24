@@ -431,7 +431,7 @@ pub fn load(arch_family: bool) -> Result<Vec<MyRepo>, String> {
 fn gh(args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new("gh").args(args).output().map_err(|_| "GitHub isn't connected: install the GitHub tool (Setup) and sign in.".to_string())?;
     if !out.status.success() {
-        let e = String::from_utf8_lossy(&out.stderr);
+        let e = crate::output::strip_ansi(&String::from_utf8_lossy(&out.stderr));
         if e.contains("auth login") || e.contains("not logged") {
             return Err("Sign in to GitHub first (the Sign in button).".into());
         }

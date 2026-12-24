@@ -9,13 +9,21 @@ compile_error!("Mix Flasher runs on Linux only.");
 mod bios_page;
 mod fold;
 mod github_page;
+mod gpu_page;
+mod guide;
+mod opened;
 mod os_page;
+mod owner_page;
+mod pi_page;
 mod connect_page;
 mod live;
 mod projects_page;
+mod sensor_setup;
+mod setup_page;
+mod wallscan_page;
 
 use adw::prelude::*;
-use fb_core::{deps, devices, disks, runner, udev};
+use fb_core::{devices, disks};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -45,13 +53,10 @@ struct Ui {
     programmers: gtk::ListBox,
     boards: gtk::ListBox,
     drives: gtk::ListBox,
-    tools: gtk::ListBox,
     /// What's plugged in, on the start page.
     plugged: gtk::Label,
     /// Shown on the start page when something still needs setting up.
     setup_banner: adw::Banner,
-    install_log: gtk::TextView,
-    installing: RefCell<bool>,
 }
 
 #[derive(Default)]
@@ -94,16 +99,16 @@ impl Nav {
 }
 
 fn build(app: &adw::Application) {
+    let toasts = adw::ToastOverlay::new();
+    let banner = adw::Banner::builder().title("Some tools Mix Flasher needs aren't installed yet.").button_label("Set up").revealed(false).build();
+    let setup = setup_page::SetupPage::new(toasts.clone(), banner.clone());
     let ui = Rc::new(Ui {
-        toasts: adw::ToastOverlay::new(),
+        toasts,
         programmers: boxed_list(),
         boards: boxed_list(),
         drives: boxed_list(),
-        tools: boxed_list(),
         plugged: gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim-label"]).build(),
-        setup_banner: adw::Banner::builder().title("Some tools Mix Flasher uses aren't installed yet.").button_label("Set up").revealed(false).build(),
-        install_log: gtk::TextView::builder().editable(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).top_margin(8).left_margin(8).build(),
-        installing: RefCell::new(false),
+        setup_banner: banner,
     });
     let nav = Rc::new(Nav {
         list: gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build(),
@@ -117,6 +122,7 @@ fn build(app: &adw::Application) {
 
     nav.add("start", "Start", "go-home-symbolic", &start_page(&nav, &ui));
     nav.add("bios", "Flash a BIOS", "media-flash-symbolic", &bios.widget);
+    nav.add("gpu", "Graphics card", "video-display-symbolic", &gpu_page::page());
     nav.add("projects", "Projects", "starred-symbolic", &projects.widget);
     let github = {
         let (projects, nav2) = (projects.clone(), Rc::downgrade(&nav));
@@ -130,6 +136,16 @@ fn build(app: &adw::Application) {
     nav.add("github", "My GitHub", "folder-download-symbolic", &github.widget);
     let os = os_page::OsPage::new();
     nav.add("os", "Install a system", "computer-symbolic", &os.widget);
+    let pi = {
+        let (os, nav2) = (os.clone(), Rc::downgrade(&nav));
+        pi_page::PiPage::new(Rc::new(move |address: &str, carries| {
+            os.use_helper(address, carries);
+            if let Some(n) = nav2.upgrade() {
+                n.go("os");
+            }
+        }))
+    };
+    nav.add("pi", "Pi helper", "input-keyboard-symbolic", &pi.widget);
     nav.add("boards", "Plug in a board", "applications-engineering-symbolic", &connect.widget);
     nav.add("reverse", "Reverse engineer", "system-search-symbolic", &reverse_engineer_page());
     nav.add(
@@ -142,7 +158,7 @@ fn build(app: &adw::Application) {
             section("Drives", "USB drives and SD cards only. Drives built into this computer are never touched.", &ui.drives),
         ]),
     );
-    nav.add("setup", "Setup", "emblem-system-symbolic", &setup_page(&ui));
+    nav.add("setup", "Setup", "emblem-system-symbolic", &setup.widget);
     {
         let n = nav.clone();
         nav.list.connect_row_selected(move |_, row| {
@@ -188,7 +204,7 @@ fn build(app: &adw::Application) {
     }
     header.pack_start(&live_btn);
 
-    refresh_tools(&ui);
+    setup.refresh();
     nav.go("start");
     let state = Rc::new(RefCell::new(State { first: true, ..Default::default() }));
     tick(&ui, &state, &connect, &projects, &bios, &os);
@@ -196,6 +212,7 @@ fn build(app: &adw::Application) {
         let (ui, state, connect, projects, bios, os) = (ui.clone(), state.clone(), connect.clone(), projects.clone(), bios.clone(), os.clone());
         gtk::glib::timeout_add_local(Duration::from_secs(1), move || {
             tick(&ui, &state, &connect, &projects, &bios, &os);
+            pi.set_disks(&state.borrow().disks);
             gtk::glib::ControlFlow::Continue
         });
     }
@@ -246,105 +263,6 @@ fn start_page(nav: &Rc<Nav>, ui: &Rc<Ui>) -> gtk::Widget {
     b.append(&gtk::Label::builder().label("Nothing is ever written to a chip, board or drive until you press the button that says so.").xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
     let clamp = adw::Clamp::builder().maximum_size(920).child(&b).build();
     gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build().upcast()
-}
-
-fn setup_page(ui: &Rc<Ui>) -> gtk::Widget {
-    let all = gtk::Button::with_label("Install everything missing");
-    all.add_css_class("pill");
-    all.add_css_class("suggested-action");
-    all.set_halign(gtk::Align::Start);
-    {
-        let ui = ui.clone();
-        all.connect_clicked(move |b| {
-            let missing: Vec<&'static deps::Tool> = deps::check().into_iter().filter(|s| s.found.is_none()).map(|s| s.tool).collect();
-            install(&ui, b, missing, !udev::installed());
-        });
-    }
-    let scroll = gtk::ScrolledWindow::builder().child(&ui.install_log).height_request(160).build();
-    let exp = gtk::Expander::builder().label("Details").child(&scroll).build();
-    column(&[
-        section(
-            "Tools",
-            &format!("Your system: {}. Each Install button asks once, then your system asks for your password.", deps::family().label()),
-            &ui.tools,
-        ),
-        section_widget("", "", &[all.upcast(), exp.upcast()]),
-    ])
-}
-
-/// Asks, then installs `tools` (and the permission rule if `rule`) with the system's own
-/// password window, showing the output under Details.
-fn install(ui: &Rc<Ui>, anchor: &gtk::Button, tools: Vec<&'static deps::Tool>, rule: bool) {
-    if *ui.installing.borrow() {
-        return;
-    }
-    if tools.is_empty() && !rule {
-        ui.toasts.add_toast(adw::Toast::new("Everything is already installed."));
-        return;
-    }
-    let mut what: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
-    if rule {
-        what.push("the permission for your boards and programmer".into());
-    }
-    let dialog = adw::AlertDialog::new(Some("Install now?"), Some(&format!("Mix Flasher will install: {}.\n\nYour system will ask for your password.", what.join(", "))));
-    dialog.add_responses(&[("cancel", "Cancel"), ("go", "Install")]);
-    dialog.set_response_appearance("go", adw::ResponseAppearance::Suggested);
-    let ui = ui.clone();
-    dialog.choose(anchor, None::<&gtk::gio::Cancellable>, move |resp| {
-        if resp != "go" {
-            return;
-        }
-        *ui.installing.borrow_mut() = true;
-        ui.install_log.buffer().set_text("");
-        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
-        std::thread::spawn(move || {
-            let t2 = tx.clone();
-            let mut res = Ok(());
-            if !tools.is_empty() {
-                res = runner::install_tools(&tools, |l| {
-                    let _ = t2.send(Ok(l.to_string()));
-                });
-            }
-            if res.is_ok() && rule {
-                res = {
-                    let argv = udev::install_argv();
-                    let t3 = t2.clone();
-                    let r = runner::exec_streaming(&argv[0], &argv[1..], None, |l| {
-                        let _ = t3.send(Ok(l.to_string()));
-                    });
-                    match r {
-                        Ok((0, _)) => Ok(()),
-                        Ok(_) => Err("The permission wasn't installed (cancelled, or the password was wrong).".into()),
-                        Err(e) => Err(format!("Couldn't ask for the password: {e}")),
-                    }
-                };
-            }
-            let _ = tx.send(Err(match res {
-                Ok(()) => String::new(),
-                Err(e) => e,
-            }));
-        });
-        let ui2 = ui.clone();
-        gtk::glib::timeout_add_local(Duration::from_millis(150), move || loop {
-            match rx.try_recv() {
-                Ok(Ok(line)) => {
-                    let buf = ui2.install_log.buffer();
-                    buf.insert(&mut buf.end_iter(), &format!("{line}\n"));
-                }
-                Ok(Err(e)) => {
-                    *ui2.installing.borrow_mut() = false;
-                    ui2.toasts.add_toast(adw::Toast::new(if e.is_empty() { "Installed. If a board or the programmer was plugged in, unplug it and plug it back in." } else { &e }));
-                    refresh_tools(&ui2);
-                    return gtk::glib::ControlFlow::Break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => return gtk::glib::ControlFlow::Continue,
-                Err(_) => {
-                    *ui2.installing.borrow_mut() = false;
-                    return gtk::glib::ControlFlow::Break;
-                }
-            }
-        });
-    });
 }
 
 /// Rescans devices and drives; redraws and announces changes only when something changed.
@@ -410,7 +328,7 @@ fn device_row(d: &devices::Device) -> gtk::Widget {
         sub.push_str(&format!(" · serial {s}"));
     }
     let row = adw::ActionRow::builder().title(d.known.name).subtitle(&sub).build();
-    let (icon, tip) = if d.accessible { ("emblem-ok-symbolic", "Ready") } else { ("dialog-warning-symbolic", "Needs the permission: Setup, then Install next to \u{201c}Permission for your boards and programmer\u{201d}") };
+    let (icon, tip) = if d.accessible { ("emblem-ok-symbolic", "Ready") } else { ("dialog-warning-symbolic", "Needs the permission: in Setup, tick \u{201c}Permission for your boards and programmer\u{201d} and press Install selected") };
     let img = gtk::Image::from_icon_name(icon);
     img.set_tooltip_text(Some(tip));
     row.add_suffix(&img);
@@ -430,47 +348,6 @@ fn drive_row(d: &disks::Disk) -> gtk::Widget {
         row.add_suffix(&gtk::Image::from_icon_name("emblem-ok-symbolic"));
     }
     row.upcast()
-}
-
-fn refresh_tools(ui: &Rc<Ui>) {
-    let st = deps::check();
-    let mut rows: Vec<gtk::Widget> = Vec::new();
-    let rule = udev::installed();
-    {
-        let row = adw::ActionRow::builder()
-            .title("Permission for your boards and programmer")
-            .subtitle(if rule { "Installed: you can use them without being an administrator." } else { "Needed once so Mix Flasher can open the CH341A, Flipper and boards." })
-            .build();
-        if rule {
-            row.add_suffix(&gtk::Image::from_icon_name("emblem-ok-symbolic"));
-        } else {
-            let b = gtk::Button::builder().label("Install").valign(gtk::Align::Center).css_classes(["suggested-action"]).build();
-            let ui2 = ui.clone();
-            b.connect_clicked(move |b| install(&ui2, b, Vec::new(), true));
-            row.add_suffix(&b);
-        }
-        rows.push(row.upcast());
-    }
-    for s in &st {
-        let sub = match s.found {
-            Some(b) => format!("{} \u{b7} installed ({b})", s.tool.why),
-            None => format!("{} \u{b7} not installed", s.tool.why),
-        };
-        let row = adw::ActionRow::builder().title(s.tool.name).subtitle(&sub).build();
-        if s.found.is_some() {
-            row.add_suffix(&gtk::Image::from_icon_name("emblem-ok-symbolic"));
-        } else {
-            let b = gtk::Button::builder().label("Install").valign(gtk::Align::Center).build();
-            let (ui2, tool) = (ui.clone(), s.tool);
-            b.connect_clicked(move |b| install(&ui2, b, vec![tool], false));
-            row.add_suffix(&b);
-        }
-        rows.push(row.upcast());
-    }
-    fill(&ui.tools, rows, "");
-    let missing = st.iter().filter(|s| s.found.is_none()).count() + usize::from(!rule);
-    ui.setup_banner.set_title(&format!("{missing} thing{} Mix Flasher uses still need installing.", if missing == 1 { "" } else { "s" }));
-    ui.setup_banner.set_revealed(missing > 0);
 }
 
 // ----- small layout helpers -----

@@ -145,6 +145,47 @@ pub static VARIANTS: &[Variant] = &[
     },
 ];
 
+/// The RuView release the bundles come from.
+pub const RELEASE: &str = "v0.8.18-esp32";
+
+/// (bundle file, size in bytes, SHA-256) of each release bundle, checked when it was pinned.
+pub const BUNDLES: &[(&str, u64, &str)] = &[
+    ("esp32-csi-node-firmware-4mb.tar.gz", 664_111, "b2297f7bc0d3d4e8dda5c8a748ec2cfa85f552ba15e9f098677e9ead54cd674f"),
+    ("esp32-csi-node-firmware-8mb.tar.gz", 812_377, "e5658a62875eaf0d0d01ecc3ecad4664a44a99d5630e4c591ad377233dee80c3"),
+    ("esp32-csi-node-firmware-c6-4mb.tar.gz", 693_191, "59be03f9201becc01bf28673d716ae3591d390b2dbc76efdb5f5685ec8f98375"),
+    ("esp32-csi-node-firmware-c5-4mb.tar.gz", 698_639, "c12bde7fd9cc10d42604b4b919cb114aefefaaf24126ab7653c666624474f3dc"),
+];
+
+/// Where a variant's bundle is downloaded from, with its size and SHA-256.
+pub fn bundle_download(v: &Variant) -> Option<(String, u64, &'static str)> {
+    BUNDLES.iter().find(|(name, _, _)| *name == v.bundle).map(|(name, size, sha)| (format!("https://github.com/ruvnet/RuView/releases/download/{RELEASE}/{name}"), *size, *sha))
+}
+
+/// Opens a downloaded bundle: the archive must be the pinned one, and every file inside must
+/// pass [`check_bundle`] for the board that's plugged in.
+pub fn open_bundle(v: &Variant, tgz: &std::path::Path, board: Chip, board_flash: u64) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let (_, size, sha) = bundle_download(v).ok_or("This firmware has no pinned download.")?;
+    let data = std::fs::read(tgz).map_err(|e| format!("Couldn't read the download: {e}"))?;
+    if data.len() as u64 != size || sha256_hex(&data) != sha {
+        return Err("The download isn't the checked RuView release. Nothing was written.".into());
+    }
+    let files = crate::unpack::flat_tgz(tgz, 16, 16 * MB)?;
+    check_bundle(v, &files, board, board_flash)?;
+    Ok(files)
+}
+
+/// Reads the chip and flash size from esptool's `flash_id` output (esptool 4 and 5 wording).
+pub fn parse_board(out: &str) -> (Option<Chip>, Option<u64>) {
+    let chip = out.lines().find_map(|l| {
+        let l = l.trim();
+        let rest = l.strip_prefix("Chip is ").or_else(|| l.strip_prefix("Chip type:"))?;
+        let name = rest.trim().split([' ', '(']).next()?;
+        Chip::from_esptool_name(name)
+    });
+    let flash = out.lines().find(|l| l.contains("flash size")).and_then(|l| l.rsplit(':').next()).and_then(|t| t.trim().trim_end_matches("MB").trim().parse::<u64>().ok()).map(|m| m * MB);
+    (chip, flash)
+}
+
 /// Why a chip can't run RuView, for the chips it doesn't support.
 pub fn unsupported_reason(chip: Chip) -> Option<&'static str> {
     match chip {
@@ -264,7 +305,7 @@ pub fn setup_settings(node_id: u8, this_computer: std::net::Ipv4Addr) -> Result<
         ("target_port", UDP_PORT.to_string()),
         ("node_id", node_id.to_string()),
         ("led_mode", "1".into()),
-        ("led_brightness", "10".into()),
+        ("led_bright", "10".into()),
     ])
 }
 
@@ -480,6 +521,151 @@ pub fn avatar(motion: f32, breathing_bpm: f32, t: f32) -> [[f32; 3]; 17] {
     ]
 }
 
+// ---------------------------------------------------------------- node settings (NVS)
+
+/// Where RuView's settings partition sits, and its size (same in every bundle's layout).
+pub const NVS_OFFSET: u32 = 0x9000;
+pub const NVS_SIZE: usize = 0x6000;
+
+/// A value in the settings partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NvsValue {
+    U8(u8),
+    U16(u16),
+    Str(String),
+}
+
+/// ESP-IDF's checksum: zlib's crc32 continued from 0xFFFFFFFF.
+fn nvs_crc(data: &[u8]) -> u32 {
+    let mut c = 0u32;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// Builds an NVS partition (format version 2) holding `items` in one namespace, byte for byte
+/// what Espressif's nvs_partition_gen makes from the same list. Done here so a Wi-Fi password
+/// never goes on a command line: the result is written to a private file and flashed.
+pub fn nvs_partition(namespace: &str, items: &[(&str, NvsValue)], size: usize) -> Result<Vec<u8>, String> {
+    const PAGE: usize = 4096;
+    const ENTRIES: usize = 126;
+    if size < 2 * PAGE || !size.is_multiple_of(PAGE) {
+        return Err("Settings partition size is wrong.".into());
+    }
+    let mut page = vec![0xFFu8; PAGE];
+    let mut bitmap = [0xFFu8; 32];
+    let mut n = 0usize;
+    let put = |page: &mut Vec<u8>, bitmap: &mut [u8; 32], bytes: &[u8], count: usize, n: &mut usize| -> Result<(), String> {
+        if *n + count > ENTRIES {
+            return Err("Too many settings for one page.".into());
+        }
+        let at = 64 + 32 * *n;
+        page[at..at + bytes.len()].copy_from_slice(bytes);
+        for _ in 0..count {
+            let bit = *n * 2;
+            bitmap[bit / 8] &= !(1 << (bit % 8));
+            *n += 1;
+        }
+        Ok(())
+    };
+    let header = |ns: u8, kind: u8, span: u8, key: &str| -> Result<[u8; 32], String> {
+        if key.is_empty() || key.len() > 15 || !key.is_ascii() {
+            return Err(format!("Setting name {key:?} is too long."));
+        }
+        let mut e = [0xFFu8; 32];
+        e[0] = ns;
+        e[1] = kind;
+        e[2] = span;
+        e[3] = 0xFF;
+        e[8..24].fill(0);
+        e[8..8 + key.len()].copy_from_slice(key.as_bytes());
+        Ok(e)
+    };
+    let seal = |e: &mut [u8; 32]| {
+        let mut d = Vec::with_capacity(28);
+        d.extend_from_slice(&e[0..4]);
+        d.extend_from_slice(&e[8..32]);
+        e[4..8].copy_from_slice(&nvs_crc(&d).to_le_bytes());
+    };
+    // The namespace entry: namespace 0, a u8 holding the namespace's index (1).
+    let mut e = header(0, 0x01, 1, namespace)?;
+    e[24] = 1;
+    seal(&mut e);
+    put(&mut page, &mut bitmap, &e, 1, &mut n)?;
+    for (key, value) in items {
+        match value {
+            NvsValue::U8(v) => {
+                let mut e = header(1, 0x01, 1, key)?;
+                e[24] = *v;
+                seal(&mut e);
+                put(&mut page, &mut bitmap, &e, 1, &mut n)?;
+            }
+            NvsValue::U16(v) => {
+                let mut e = header(1, 0x02, 1, key)?;
+                e[24..26].copy_from_slice(&v.to_le_bytes());
+                seal(&mut e);
+                put(&mut page, &mut bitmap, &e, 1, &mut n)?;
+            }
+            NvsValue::Str(s) => {
+                if s.contains('\0') {
+                    return Err(format!("{key} can't contain a zero byte."));
+                }
+                let mut data = s.as_bytes().to_vec();
+                data.push(0);
+                if data.len() > 4000 {
+                    return Err(format!("{key} is too long."));
+                }
+                let chunks = data.len().div_ceil(32);
+                let mut e = header(1, 0x21, u8::try_from(chunks + 1).map_err(|_| "too long")?, key)?;
+                e[24..26].copy_from_slice(&u16::try_from(data.len()).map_err(|_| "too long")?.to_le_bytes());
+                e[28..32].copy_from_slice(&nvs_crc(&data).to_le_bytes());
+                seal(&mut e);
+                put(&mut page, &mut bitmap, &e, 1, &mut n)?;
+                put(&mut page, &mut bitmap, &data, chunks, &mut n)?;
+            }
+        }
+    }
+    page[32..64].copy_from_slice(&bitmap);
+    let mut h = [0xFFu8; 32];
+    h[0..4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // active
+    h[4..8].copy_from_slice(&0u32.to_le_bytes()); // sequence number
+    h[8] = 0xFE; // format version 2
+    let crc = nvs_crc(&h[4..28]);
+    h[28..32].copy_from_slice(&crc.to_le_bytes());
+    page[0..32].copy_from_slice(&h);
+    let mut out = page;
+    out.resize(size, 0xFF);
+    Ok(out)
+}
+
+/// The settings for a new node: the home Wi-Fi it joins, where it sends (this computer), its
+/// number, and a steady dim LED. `password` may be empty for an open network.
+pub fn node_nvs(ssid: &str, password: &str, node_id: u8, this_computer: std::net::Ipv4Addr) -> Result<Vec<u8>, String> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("The Wi-Fi name must be 1 to 32 characters.".into());
+    }
+    if !password.is_empty() && !(8..=63).contains(&password.len()) {
+        return Err("A Wi-Fi password is 8 to 63 characters.".into());
+    }
+    if ssid.contains(char::is_control) || password.contains(char::is_control) {
+        return Err("The Wi-Fi name or password has a control character in it.".into());
+    }
+    let mut items: Vec<(&str, NvsValue)> = vec![("ssid", NvsValue::Str(ssid.into())), ("password", NvsValue::Str(password.into()))];
+    for (k, v) in setup_settings(node_id, this_computer)? {
+        let value = match k {
+            "target_ip" => NvsValue::Str(v),
+            "target_port" => NvsValue::U16(v.parse().map_err(|_| "bad port")?),
+            _ => NvsValue::U8(v.parse().map_err(|_| "bad number")?),
+        };
+        items.push((k, value));
+    }
+    nvs_partition("csi_cfg", &items, NVS_SIZE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +696,48 @@ mod tests {
         }
         files.insert("SHA256SUMS.txt".into(), sums.into_bytes());
         files
+    }
+
+    /// Opens real downloaded bundles (set FB_RUVIEW_DIR to a folder holding them).
+    #[test]
+    #[ignore = "needs the downloaded bundles"]
+    fn real_bundles_open_for_their_own_chip_only() {
+        let dir = std::path::PathBuf::from(std::env::var("FB_RUVIEW_DIR").unwrap());
+        for v in VARIANTS {
+            let p = dir.join(v.bundle);
+            let files = open_bundle(v, &p, v.chip, 16 * MB).unwrap_or_else(|e| panic!("{}: {e}", v.id));
+            assert!(v.files.iter().all(|(_, n)| files.contains_key(*n)));
+            let other = if v.chip == Chip::Esp32S3 { Chip::Esp32C6 } else { Chip::Esp32S3 };
+            assert!(open_bundle(v, &p, other, 16 * MB).is_err(), "{} must refuse another chip", v.id);
+            assert!(open_bundle(v, &p, v.chip, 2 * MB).is_err(), "{} must refuse too little flash", v.id);
+        }
+    }
+
+    #[test]
+    fn every_variant_has_a_pinned_bundle_and_the_board_is_read() {
+        for v in VARIANTS {
+            let (url, size, sha) = bundle_download(v).unwrap();
+            assert!(url.starts_with("https://github.com/ruvnet/RuView/releases/download/") && size > 0 && sha.len() == 64, "{}", v.id);
+        }
+        let v4 = "esptool.py v4.8.1\nChip is ESP32-S3 (QFN56) (revision v0.2)\nDetected flash size: 8MB\n";
+        assert_eq!(parse_board(v4), (Some(Chip::Esp32S3), Some(8 * MB)));
+        let v5 = "esptool v5.0.0\nChip type:          ESP32-C6 (QFN40) (revision v0.1)\nDetected flash size: 4MB\n";
+        assert_eq!(parse_board(v5), (Some(Chip::Esp32C6), Some(4 * MB)));
+        assert_eq!(parse_board("nothing"), (None, None));
+    }
+
+    #[test]
+    fn node_settings_match_espressifs_own_generator() {
+        // Made with: python -m esp_idf_nvs_partition_gen generate (0.4.0), from the same values.
+        let want = include_bytes!("../tests/data/ruview-nvs-example.bin");
+        let got = node_nvs("Example Home Wifi", "not-a-real-password-123", 3, "192.168.1.20".parse().unwrap()).unwrap();
+        assert_eq!(got.len(), want.len());
+        if let Some(at) = got.iter().zip(want.iter()).position(|(a, b)| a != b) {
+            panic!("first difference at byte {at:#x}");
+        }
+        assert!(node_nvs("", "", 1, "192.168.1.20".parse().unwrap()).is_err());
+        assert!(node_nvs("x", "short", 1, "192.168.1.20".parse().unwrap()).is_err());
+        assert!(node_nvs("x", "", 1, "8.8.8.8".parse().unwrap()).is_err(), "only to this computer at home");
     }
 
     #[test]
@@ -686,30 +914,6 @@ mod tests {
                 b[..4].copy_from_slice(&magic.to_le_bytes());
             }
             let _ = parse(&b);
-        }
-    }
-
-    /// Checks the real downloaded bundles: FB_RUVIEW_DIR=<dir with b-4mb, b-8mb, b-c6-4mb, b-c5-4mb>.
-    #[test]
-    #[ignore = "needs the downloaded RuView release"]
-    fn real_bundles_pass_for_their_own_chip_only() {
-        let dir = std::path::PathBuf::from(std::env::var("FB_RUVIEW_DIR").unwrap());
-        let folder = |v: &Variant| match v.id {
-            "s3-4mb" => "b-4mb",
-            "s3-8mb-display" => "b-8mb",
-            "c6-4mb" => "b-c6-4mb",
-            _ => "b-c5-4mb",
-        };
-        for v in VARIANTS {
-            let mut files = BTreeMap::new();
-            for e in std::fs::read_dir(dir.join(folder(v))).unwrap() {
-                let e = e.unwrap();
-                files.insert(e.file_name().to_string_lossy().to_string(), std::fs::read(e.path()).unwrap());
-            }
-            check_bundle(v, &files, v.chip, 8 * MB).unwrap_or_else(|e| panic!("{}: {e}", v.id));
-            for other in [Chip::Esp32S3, Chip::Esp32C6, Chip::Esp32C5].into_iter().filter(|c| *c != v.chip) {
-                assert!(check_bundle(v, &files, other, 8 * MB).is_err());
-            }
         }
     }
 

@@ -78,23 +78,35 @@ pub struct Tool {
     pub pkg: [Option<&'static str>; 4],
     /// Python tool installed with pipx where the distro has no package.
     pub pipx: Option<&'static str>,
+    /// Package in the AUR (Arch family), for tools the official repositories don't have.
+    pub aur: Option<&'static str>,
+}
+
+/// The tools every main feature needs. The Arch package depends on these (packaging/arch/PKGBUILD).
+pub const NEEDED: &[&str] = &["flashprog", "esptool", "arduino-cli", "git", "avrdude", "GnuPG", "pipx"];
+
+impl Tool {
+    #[must_use]
+    pub fn needed(&self) -> bool {
+        NEEDED.contains(&self.name)
+    }
 }
 
 /// Package names still need checking on each distro before the first release (see docs/PLAN.md).
 pub const TOOLS: &[Tool] = &[
-    Tool { name: "flashprog", bins: &["flashprog", "flashrom"], need: Need::Bios, why: "Reads and writes the BIOS chip through the CH341A (flashrom also works).", pkg: [Some("flashrom"), Some("flashrom"), Some("flashrom"), Some("flashrom")], pipx: None },
-    Tool { name: "Podman or Docker", bins: &["podman", "docker"], need: Need::Build, why: "Builds coreboot, Libreboot and Heads in a sealed box, away from your system.", pkg: [Some("podman"), Some("podman"), Some("podman"), Some("podman")], pipx: None },
-    Tool { name: "esptool", bins: &["esptool", "esptool.py"], need: Need::Boards, why: "Flashes ESP32 boards.", pkg: [Some("esptool"), Some("esptool"), Some("esptool"), None], pipx: Some("esptool") },
-    Tool { name: "mpremote", bins: &["mpremote"], need: Need::Boards, why: "Sends MicroPython code to ESP32 and Pico boards.", pkg: [None, None, None, None], pipx: Some("mpremote") },
-    Tool { name: "picotool", bins: &["picotool"], need: Need::Boards, why: "Talks to Raspberry Pi Pico boards.", pkg: [Some("picotool"), Some("picotool"), Some("picotool"), None], pipx: None },
-    Tool { name: "PlatformIO", bins: &["pio", "platformio"], need: Need::Boards, why: "Builds Arduino and C/C++ projects for many boards.", pkg: [Some("platformio-core"), None, None, None], pipx: Some("platformio") },
-    Tool { name: "arduino-cli", bins: &["arduino-cli"], need: Need::Boards, why: "Builds Arduino sketches (.ino).", pkg: [Some("arduino-cli"), None, None, None], pipx: None },
-    Tool { name: "git", bins: &["git"], need: Need::Boards, why: "Fetches open-source projects at the exact version Mix Flasher checked.", pkg: [Some("git"), Some("git"), Some("git"), Some("git")], pipx: None },
-    Tool { name: "avrdude", bins: &["avrdude"], need: Need::Boards, why: "Writes ready-made .hex files to an Arduino Uno.", pkg: [Some("avrdude"), Some("avrdude"), Some("avrdude"), Some("avrdude")], pipx: None },
-    Tool { name: "GitHub CLI", bins: &["gh"], need: Need::Boards, why: "Lists your own GitHub projects and fetches them with your sign-in.", pkg: [Some("github-cli"), Some("gh"), Some("gh"), Some("gh")], pipx: None },
-    Tool { name: "GnuPG", bins: &["gpgv"], need: Need::Boards, why: "Checks Ubuntu's signature on what Install a system downloads.", pkg: [Some("gnupg"), Some("gpgv"), Some("gnupg2"), Some("gpg2")], pipx: None },
-    Tool { name: "xorriso", bins: &["xorriso"], need: Need::Boards, why: "Adds your settings to Ubuntu Server for a hands-off install.", pkg: [Some("libisoburn"), Some("xorriso"), Some("xorriso"), Some("xorriso")], pipx: None },
-    Tool { name: "pipx", bins: &["pipx"], need: Need::Boards, why: "Installs the Python-based board tools without touching system Python.", pkg: [Some("python-pipx"), Some("pipx"), Some("pipx"), Some("python3-pipx")], pipx: None },
+    Tool { name: "flashprog", bins: &["flashprog", "flashrom"], need: Need::Bios, why: "Reads and writes the BIOS chip through the CH341A (flashrom also works).", pkg: [Some("flashrom"), Some("flashrom"), Some("flashrom"), Some("flashrom")], pipx: None, aur: None },
+    Tool { name: "Podman or Docker", bins: &["podman", "docker"], need: Need::Build, why: "Builds coreboot, Libreboot and Heads in a sealed box, away from your system.", pkg: [Some("podman"), Some("podman"), Some("podman"), Some("podman")], pipx: None, aur: None },
+    Tool { name: "esptool", bins: &["esptool", "esptool.py"], need: Need::Boards, why: "Flashes ESP32 boards.", pkg: [Some("esptool"), Some("esptool"), Some("esptool"), None], pipx: Some("esptool"), aur: None },
+    Tool { name: "mpremote", bins: &["mpremote"], need: Need::Boards, why: "Sends MicroPython code to ESP32 and Pico boards.", pkg: [None, None, None, None], pipx: Some("mpremote"), aur: None },
+    Tool { name: "picotool", bins: &["picotool"], need: Need::Boards, why: "Optional: talks to Raspberry Pi Pico boards. Mix Flasher already writes a Pico without it.", pkg: [None, Some("picotool"), Some("picotool"), None], pipx: None, aur: Some("picotool") },
+    Tool { name: "PlatformIO", bins: &["pio", "platformio"], need: Need::Boards, why: "Builds Arduino and C/C++ projects for many boards.", pkg: [Some("platformio-core"), None, None, None], pipx: Some("platformio"), aur: None },
+    Tool { name: "arduino-cli", bins: &["arduino-cli"], need: Need::Boards, why: "Builds Arduino sketches (.ino).", pkg: [Some("arduino-cli"), None, None, None], pipx: None, aur: None },
+    Tool { name: "git", bins: &["git"], need: Need::Boards, why: "Fetches open-source projects at the exact version Mix Flasher checked.", pkg: [Some("git"), Some("git"), Some("git"), Some("git")], pipx: None, aur: None },
+    Tool { name: "avrdude", bins: &["avrdude"], need: Need::Boards, why: "Writes ready-made .hex files to an Arduino Uno.", pkg: [Some("avrdude"), Some("avrdude"), Some("avrdude"), Some("avrdude")], pipx: None, aur: None },
+    Tool { name: "GitHub CLI", bins: &["gh"], need: Need::Boards, why: "Lists your own GitHub projects and fetches them with your sign-in.", pkg: [Some("github-cli"), Some("gh"), Some("gh"), Some("gh")], pipx: None, aur: None },
+    Tool { name: "GnuPG", bins: &["gpgv"], need: Need::Boards, why: "Checks Ubuntu's signature on what Install a system downloads.", pkg: [Some("gnupg"), Some("gpgv"), Some("gnupg2"), Some("gpg2")], pipx: None, aur: None },
+    Tool { name: "xorriso", bins: &["xorriso"], need: Need::Boards, why: "Adds your settings to Ubuntu Server for a hands-off install.", pkg: [Some("libisoburn"), Some("xorriso"), Some("xorriso"), Some("xorriso")], pipx: None, aur: None },
+    Tool { name: "pipx", bins: &["pipx"], need: Need::Boards, why: "Installs the Python-based board tools without touching system Python.", pkg: [Some("python-pipx"), Some("pipx"), Some("pipx"), Some("python3-pipx")], pipx: None, aur: None },
 ];
 
 /// True if `bin` is an executable file on PATH.
@@ -123,45 +135,57 @@ pub fn check() -> Vec<Status> {
     check_with(on_path)
 }
 
-/// The commands that install every missing tool, one per line, for this family.
-pub fn install_commands(fam: Family, missing: &[&Tool]) -> Vec<String> {
+/// How one tool can be installed on a family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The distro's own package manager.
+    System(&'static str),
+    Pipx(&'static str),
+    /// The AUR, through paru or yay in a terminal.
+    Aur(&'static str),
+    Manual,
+}
+
+#[must_use]
+pub fn route(fam: Family, tool: &Tool) -> Route {
     let idx = match fam {
-        Family::Arch => 0,
-        Family::Debian => 1,
-        Family::Fedora => 2,
-        Family::Suse => 3,
-        Family::Other => usize::MAX,
+        Family::Arch => Some(0),
+        Family::Debian => Some(1),
+        Family::Fedora => Some(2),
+        Family::Suse => Some(3),
+        Family::Other => None,
     };
-    let mut pkgs = Vec::new();
-    let mut pipx = Vec::new();
-    let mut manual = Vec::new();
-    for t in missing {
-        match t.pkg.get(idx).copied().flatten() {
-            Some(p) => pkgs.push(p),
-            None => match t.pipx {
-                Some(p) => pipx.push(p),
-                None => manual.push(t.name),
-            },
-        }
+    if let Some(p) = idx.and_then(|i| tool.pkg[i]) {
+        Route::System(p)
+    } else if let (Family::Arch, Some(p)) = (fam, tool.aur) {
+        Route::Aur(p)
+    } else if let Some(p) = tool.pipx {
+        Route::Pipx(p)
+    } else {
+        Route::Manual
     }
-    let mut out = Vec::new();
-    if !pkgs.is_empty() {
-        let list = pkgs.join(" ");
-        out.push(match fam {
-            Family::Arch => format!("sudo pacman -S --needed {list}"),
-            Family::Debian => format!("sudo apt install {list}"),
-            Family::Fedora => format!("sudo dnf install {list}"),
-            Family::Suse => format!("sudo zypper install {list}"),
-            Family::Other => format!("Install with your package manager: {list}"),
-        });
+}
+
+/// The AUR helper on this computer, if there is one.
+#[must_use]
+pub fn aur_helper() -> Option<&'static str> {
+    ["paru", "yay"].into_iter().find(|h| on_path(h))
+}
+
+/// Why an AUR tool is left alone when there's no paru or yay.
+#[must_use]
+pub fn no_aur_helper_reason(tool: &Tool) -> String {
+    if tool.name == "picotool" {
+        "Not installed, and that's fine: picotool is optional. A Pico is written by copying a .uf2 file while it's in BOOTSEL mode, which Mix Flasher already does without it. To get picotool anyway, install paru, or build it from Raspberry Pi's instructions.".into()
+    } else {
+        format!("Not installed: {} is only in the AUR. Install paru, then try again.", tool.name)
     }
-    for p in pipx {
-        out.push(format!("pipx install {p}"));
-    }
-    for m in manual {
-        out.push(format!("# {m}: get it from the project's official release page (the app will check its hash)"));
-    }
-    out
+}
+
+/// Why a tool with no package here is left alone.
+#[must_use]
+pub fn manual_reason(tool: &Tool) -> String {
+    format!("Your system has no package for {}. Get it from the project's official release page.", tool.name)
 }
 
 #[cfg(test)]
@@ -184,13 +208,24 @@ mod tests {
     }
 
     #[test]
-    fn install_commands_use_the_right_manager_and_pipx() {
-        let missing: Vec<&Tool> = TOOLS.iter().filter(|t| ["esptool", "mpremote", "arduino-cli"].contains(&t.name)).collect();
-        let deb = install_commands(Family::Debian, &missing);
-        assert_eq!(deb[0], "sudo apt install esptool");
-        assert!(deb.contains(&"pipx install mpremote".to_string()));
-        assert!(deb.iter().any(|l| l.starts_with("# arduino-cli")));
-        let arch = install_commands(Family::Arch, &missing);
-        assert_eq!(arch[0], "sudo pacman -S --needed esptool arduino-cli");
+    fn each_family_gets_the_right_route() {
+        let tool = |n: &str| TOOLS.iter().find(|t| t.name == n).unwrap();
+        assert_eq!(route(Family::Arch, tool("picotool")), Route::Aur("picotool"));
+        assert_eq!(route(Family::Debian, tool("picotool")), Route::System("picotool"));
+        assert_eq!(route(Family::Arch, tool("arduino-cli")), Route::System("arduino-cli"));
+        assert_eq!(route(Family::Debian, tool("arduino-cli")), Route::Manual);
+        assert_eq!(route(Family::Debian, tool("mpremote")), Route::Pipx("mpremote"));
+        assert_eq!(route(Family::Other, tool("esptool")), Route::Pipx("esptool"));
+    }
+
+    #[test]
+    fn every_needed_tool_is_listed_and_is_a_dependency_of_the_arch_package() {
+        let pkgbuild = include_str!("../../../packaging/arch/PKGBUILD");
+        let depends = pkgbuild.lines().skip_while(|l| !l.starts_with("depends=(")).take_while(|l| !l.starts_with("makedepends")).collect::<String>();
+        assert_eq!(TOOLS.iter().filter(|t| t.needed()).count(), NEEDED.len());
+        for t in TOOLS.iter().filter(|t| t.needed()) {
+            let Route::System(p) = route(Family::Arch, t) else { panic!("{} isn't in the official repositories", t.name) };
+            assert!(depends.contains(&format!("'{p}'")), "{p} is missing from depends");
+        }
     }
 }

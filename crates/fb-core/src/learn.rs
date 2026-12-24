@@ -88,6 +88,22 @@ const STILL_M: f32 = 0.5;
 const WALL_GAP: f32 = 0.45;
 const MAX_STOPS: usize = 20_000;
 
+/// Somewhere people have stopped again and again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub x: f32,
+    pub z: f32,
+    pub stops: u32,
+    /// Seconds spent stopped there, all told.
+    pub secs: f32,
+}
+
+/// Fewer stops than this at a spot could be chance.
+const PLACE_STOPS: u32 = 3;
+const PLACE_M: f32 = 1.2;
+/// Time spent in a cell before it shows as walked over.
+const WORN_SECS: f32 = 10.0;
+
 /// A furniture guess, waiting for confirmation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Guess {
@@ -198,6 +214,39 @@ impl Learner {
         }
         let _ = (edge(0, false), edge(1, false));
         Some((w.clamp(1.5, 40.0), d.clamp(1.5, 40.0)))
+    }
+
+    /// Where people repeatedly stop, busiest first (at most 20). Used outdoors, where there's
+    /// no furniture to guess.
+    #[must_use]
+    pub fn places(&self) -> Vec<Place> {
+        let mut all: Vec<Place> = Vec::new();
+        for s in &self.stops {
+            if let Some(p) = all.iter_mut().find(|p| (p.x - s.x).hypot(p.z - s.z) <= PLACE_M) {
+                #[allow(clippy::cast_precision_loss)]
+                let n = p.stops as f32;
+                (p.x, p.z) = ((p.x * n + s.x) / (n + 1.0), (p.z * n + s.z) / (n + 1.0));
+                p.stops += 1;
+                p.secs += s.secs;
+            } else {
+                all.push(Place { x: s.x, z: s.z, stops: 1, secs: s.secs });
+            }
+        }
+        all.retain(|p| p.stops >= PLACE_STOPS);
+        all.sort_by_key(|p| std::cmp::Reverse(p.stops));
+        all.truncate(20);
+        all
+    }
+
+    /// Cells people have spent time in or passed through often: (middle x, middle z, 0..1 how
+    /// much), the most used 1500.
+    #[must_use]
+    pub fn worn(&self) -> Vec<(f32, f32, f32)> {
+        let mut v: Vec<(&(i32, i32), f32)> = self.cells.iter().filter(|(_, t)| **t >= WORN_SECS).map(|(k, t)| (k, *t)).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v.truncate(1500);
+        #[allow(clippy::cast_precision_loss)]
+        v.into_iter().map(|((c, r), t)| ((*c as f32 + 0.5) * CELL, (*r as f32 + 0.5) * CELL, (t / 300.0).min(1.0))).collect()
     }
 
     /// Furniture guesses for a room of this size, surest first.
@@ -538,6 +587,16 @@ mod tests {
         let bed = g.iter().find(|g| g.item.kind == Kind::Bed).unwrap();
         assert!(bed.item.w >= 1.5, "{:?}", bed.item);
         assert_eq!(g.iter().filter(|g| g.item.kind == Kind::Bed).count(), 1);
+    }
+
+    #[test]
+    fn places_need_repeated_stops() {
+        let l = day();
+        let p = l.places();
+        assert!(p.iter().any(|p| (p.x - 4.3).hypot(p.z - 2.5) < 0.5 && p.stops >= 6), "{p:?}");
+        assert!(p.iter().all(|p| p.stops >= 3));
+        assert!(!l.worn().is_empty());
+        assert!(Learner::default().places().is_empty() && Learner::default().worn().is_empty());
     }
 
     #[test]

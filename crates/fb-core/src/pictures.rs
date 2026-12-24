@@ -256,6 +256,103 @@ fn port_marks(
     }
 }
 
+/// The 40-pin header drawn with its top-left corner (pin 2) at `x, y`: pin 1 is at the bottom
+/// left, odd numbers along the bottom row, the end nearest the SD card.
+fn header40(s: &mut Svg, x: f32, y: f32, dx: f32) {
+    s.rect(x - 8.0, y - 8.0, dx * 19.0 + 16.0, dx + 16.0, 3.0, "#111", "#555");
+    for i in 0..20u8 {
+        let px = x + dx * f32::from(i);
+        s.circle(px, y, 3.5, "#c9a227");
+        s.circle(px, y + dx, 3.5, "#c9a227");
+    }
+}
+
+/// Which port of the helper goes to the other computer, and where its power comes from.
+#[must_use]
+pub fn pi_helper_svg(m: &crate::pihelper::Model) -> String {
+    let mut s = Svg::new();
+    let other = |s: &mut Svg, x: f32, y: f32| {
+        s.rect(x, y, 84.0, 52.0, 5.0, "#3a3f5c", "#8a8fa8");
+        s.rect(x + 6.0, y + 6.0, 72.0, 36.0, 2.0, "#8d5ade", "#8d5ade");
+        s.text(x + 42.0, y + 68.0, 11.0, "#c8cbe0", "middle", "other computer");
+    };
+    if m.name.starts_with("Pi Zero") {
+        s.rect(90.0, 90.0, 260.0, 120.0, 10.0, "#1d6b3a", "#3a8f5c");
+        header40(&mut s, 125.0, 102.0, 10.0);
+        s.text(125.0, 132.0, 10.0, "#e8e8e8", "start", "pin 1");
+        s.rect(84.0, 130.0, 24.0, 40.0, 2.0, "#c7c9cf", "#8d9099");
+        s.text(112.0, 155.0, 10.0, "#e8e8e8", "start", "SD card");
+        s.rect(124.0, 200.0, 36.0, 16.0, 2.0, "#c7c9cf", "#8d9099");
+        s.text(142.0, 195.0, 10.0, "#e8e8e8", "middle", "video");
+        for (x, label) in [(240.0, "USB"), (295.0, "PWR")] {
+            s.rect(x, 200.0, 30.0, 16.0, 4.0, "#c7c9cf", "#8d9099");
+            s.text(x + 15.0, 195.0, 11.0, "#e8e8e8", "middle", label);
+        }
+        s.path("M255,216 L255,272 L352,272", YELLOW, 5.0);
+        s.mark(240.0, 200.0, 30.0, 16.0, "to the other computer", 150.0, 272.0);
+        s.path("M310,216 L310,232 L400,232 L400,150", "#8a8fa8", 4.0);
+        s.text(400.0, 140.0, 11.0, "#c8cbe0", "middle", "charger (best)");
+        other(&mut s, 356.0, 244.0);
+    } else if m.name.starts_with("Compute") {
+        s.rect(60.0, 70.0, 290.0, 170.0, 8.0, "#1d6b3a", "#3a8f5c");
+        header40(&mut s, 130.0, 86.0, 10.0);
+        s.text(130.0, 116.0, 10.0, "#e8e8e8", "start", "pin 1 (check the print on your board)");
+        s.rect(130.0, 130.0, 150.0, 70.0, 4.0, "#262626", "#666");
+        s.text(205.0, 170.0, 12.0, "#ccc", "middle", "CM4 Lite + SD");
+        s.rect(200.0, 232.0, 30.0, 14.0, 3.0, "#c7c9cf", "#8d9099");
+        s.rect(48.0, 120.0, 24.0, 24.0, 3.0, "#222", "#777");
+        s.text(76.0, 136.0, 10.0, "#e8e8e8", "start", "power");
+        s.path("M215,246 L215,268 L352,262", YELLOW, 5.0);
+        s.mark(200.0, 232.0, 30.0, 14.0, "micro-USB, to the other computer", 130.0, 290.0);
+        other(&mut s, 356.0, 220.0);
+    } else {
+        s.rect(60.0, 60.0, 300.0, 180.0, 10.0, "#1d6b3a", "#3a8f5c");
+        header40(&mut s, 95.0, 76.0, 10.0);
+        s.text(95.0, 106.0, 10.0, "#e8e8e8", "start", "pin 1");
+        // The Pi 4 has its network socket at the top; the Pi 5 at the bottom.
+        let (lan, usb) = if m.name == "Pi 5" { (190.0, [72.0, 131.0]) } else { (72.0, [131.0, 190.0]) };
+        s.rect(318.0, lan, 50.0, 44.0, 3.0, "#c7c9cf", "#8d9099");
+        s.text(343.0, lan + 26.0, 10.0, "#14162a", "middle", "network");
+        for y in usb {
+            s.rect(318.0, y, 50.0, 44.0, 3.0, "#8d9099", "#666");
+            s.text(343.0, y + 26.0, 10.0, "#14162a", "middle", "USB");
+        }
+        s.rect(92.0, 232.0, 30.0, 14.0, 4.0, "#c7c9cf", "#8d9099");
+        s.path("M107,246 L107,296 L352,262", YELLOW, 5.0);
+        s.mark(92.0, 232.0, 30.0, 14.0, "USB-C, to the other computer", 200.0, 272.0);
+        other(&mut s, 356.0, 246.0);
+    }
+    s.finish(&format!("{}: where the cable goes", m.name))
+}
+
+/// The start button's wiring: between header pin 11 and pin 9, two neighbours on the row of
+/// odd numbers.
+#[must_use]
+pub fn pi_button_svg() -> String {
+    let (signal, ground, gpio) = crate::pihelper::BUTTON_PINS;
+    let mut s = Svg::new();
+    let (x, y, dx) = (40.0, 90.0, 20.0);
+    header40(&mut s, x, y, dx);
+    s.text(x - 16.0, y + dx + 4.0, 11.0, "#e8e8e8", "end", "1");
+    s.text(x - 16.0, y + 4.0, 11.0, "#e8e8e8", "end", "2");
+    s.text(x - 8.0, y - 18.0, 11.0, "#c8cbe0", "start", "SD card end");
+    // Pin n (odd) sits in column (n - 1) / 2 of the bottom row.
+    let at = |pin: u8| x + dx * f32::from((pin - 1) / 2);
+    for (pin, colour, label_x) in [(ground, "#8a8fa8", 72.0), (signal, YELLOW, 230.0)] {
+        let px = at(pin);
+        s.circle(px, y + dx, 7.0, colour);
+        let end = if pin == ground { 200.0 } else { 260.0 };
+        s.path(&format!("M{px},{} L{px},180 L{end},215", y + dx), colour, 4.0);
+        let what = if pin == ground { format!("pin {pin} (ground)") } else { format!("pin {pin} (GPIO{gpio})") };
+        s.text(label_x, 170.0, 12.0, colour, "middle", &what);
+    }
+    s.rect(185.0, 215.0, 90.0, 50.0, 8.0, "#2a2a2a", "#777");
+    s.circle(230.0, 240.0, 18.0, "#e0453a");
+    s.text(230.0, 285.0, 13.0, "#e8e8e8", "middle", "push button (any that springs back)");
+    s.text(230.0, 305.0, 12.0, "#c8cbe0", "middle", "Wire it with the Pi unplugged. No resistor needed.");
+    s.finish("Start button: two wires")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +371,16 @@ mod tests {
         assert!(board_svg(Board::Esp32S3, Highlight::BootAndReset).contains("hold BOOT"));
         assert!(board_svg(Board::Pico, Highlight::Bootsel).contains("BOOTSEL"));
         assert!(board_svg(Board::Uno, Highlight::Reset).contains("press RESET"));
+    }
+
+    #[test]
+    fn pi_pictures_are_complete() {
+        for m in crate::pihelper::MODELS {
+            let svg = pi_helper_svg(m);
+            assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && svg.contains("to the other computer"), "{}", m.name);
+        }
+        let b = pi_button_svg();
+        assert!(b.contains("pin 9 (ground)") && b.contains("pin 11 (GPIO17)") && b.ends_with("</svg>"));
     }
 
     #[test]

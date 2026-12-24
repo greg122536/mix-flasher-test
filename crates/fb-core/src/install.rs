@@ -153,7 +153,7 @@ pub fn file_fits(p: &Path, board: Board) -> Result<(), String> {
     let ok = match board {
         Board::Pico | Board::Pico2 => matches!(ext.as_str(), "uf2" | "ino" | "py"),
         Board::Uno => matches!(ext.as_str(), "hex" | "ino"),
-        Board::FlipperZero => flipper_dir(&name).is_some(),
+        Board::FlipperZero => flipper_dir(&name).is_some() || name.ends_with(".tgz"),
         _ => matches!(ext.as_str(), "bin" | "ino" | "py"),
     };
     if ok {
@@ -162,7 +162,7 @@ pub fn file_fits(p: &Path, board: Board) -> Result<(), String> {
         let want = match board {
             Board::Pico | Board::Pico2 => ".uf2, .ino or .py",
             Board::Uno => ".hex or .ino",
-            Board::FlipperZero => ".fmf, .ir, .sub, .nfc, .rfid, .ibtn, .fap or .txt (BadUSB)",
+            Board::FlipperZero => ".fmf, .ir, .sub, .nfc, .rfid, .ibtn, .fap, .txt (BadUSB) or .tgz (firmware update)",
             _ => ".bin (a complete image), .ino or .py",
         };
         Err(format!("A {} takes {want} files.", board.name()))
@@ -256,6 +256,10 @@ pub enum Op {
     ContainerBuild { dir: PathBuf, env: String },
     /// Build and write a found Arduino sketch folder.
     OnlineSketch { dir: PathBuf, board: Board },
+    /// Take one file out of a downloaded .zip, checking its size and SHA-256.
+    Unzip { zip: PathBuf, member: String, sha256: String, size: u64, to: PathBuf },
+    /// Check a Flipper update package, copy it to the SD card and tell the Flipper to install it.
+    FlipperUpdate { package: PathBuf },
     /// Copy one downloaded file to a path on the Flipper's SD card.
     FlipperFileFrom { file: PathBuf, dest: String },
 }
@@ -472,6 +476,11 @@ const LIBRARY_FOR_HEADER: &[(&str, &[&str])] = &[
     ("TFT_eSPI.h", &["TFT_eSPI"]),
 ];
 
+/// The libraries known to provide `header`.
+pub(crate) fn libraries_for(header: &str) -> Option<&'static [&'static str]> {
+    LIBRARY_FOR_HEADER.iter().find(|(h, _)| *h == header).map(|(_, l)| *l)
+}
+
 /// The libraries a sketch folder includes that Mix Flasher knows how to get.
 #[must_use]
 pub fn needed_libraries(sketch: &Path) -> Vec<&'static str> {
@@ -490,8 +499,8 @@ pub fn needed_libraries(sketch: &Path) -> Vec<&'static str> {
             if sketch.join(header).is_file() {
                 continue;
             }
-            if let Some((_, libs)) = LIBRARY_FOR_HEADER.iter().find(|(h, _)| *h == header) {
-                for l in *libs {
+            if let Some(libs) = libraries_for(header) {
+                for l in libs {
                     if !out.contains(l) {
                         out.push(l);
                     }
@@ -512,7 +521,8 @@ pub fn plan(board: Board, queue: &Queue, dirs: &Dirs, stamp: &str) -> Result<Vec
         ops.push(Op::Hands { text: "Turn the Flipper on and plug it in. Close qFlipper if it's open (it holds the port).".into(), highlight: Highlight::Port, until: Until::BoardReady });
         let mut files = Vec::new();
         let mut online = Vec::new();
-        for item in queue.items() {
+        let update = queue.program.as_ref().filter(|p| is_flipper_update(p));
+        for item in queue.items().into_iter().filter(|i| Some(*i) != update) {
             if let Item::Online(f) = item {
                 // Its own steps, minus a second "plug it in".
                 online.extend(crate::online::plan(board, f, dirs)?.into_iter().filter(|o| !matches!(o, Op::Hands { .. })));
@@ -524,6 +534,10 @@ pub fn plan(board: Board, queue: &Queue, dirs: &Dirs, stamp: &str) -> Result<Vec
             ops.push(Op::FlipperFiles { files });
         }
         ops.extend(online);
+        // Last, because the Flipper restarts to install it.
+        if let Some(u) = update {
+            ops.extend(flipper_update_ops(u, dirs)?);
+        }
         return Ok(ops);
     }
     if !is_pico(board) {
@@ -540,6 +554,49 @@ pub fn plan(board: Board, queue: &Queue, dirs: &Dirs, stamp: &str) -> Result<Vec
         ops.extend(python_ops(board, &py, queue.program.as_ref(), dirs)?);
     }
     Ok(ops)
+}
+
+fn is_flipper_update(item: &Item) -> bool {
+    match item {
+        Item::Catalog { id, .. } => catalog::find(id).is_some_and(|f| matches!(f.how, How::FlipperUpdate { .. })),
+        Item::File(p) => p.to_string_lossy().to_lowercase().ends_with(".tgz"),
+        _ => false,
+    }
+}
+
+fn flipper_update_ops(item: &Item, dirs: &Dirs) -> Result<Vec<Op>, String> {
+    let mut ops = Vec::new();
+    let package = match item {
+        Item::Catalog { id, .. } => {
+            let f = catalog::find(id).ok_or("That project is no longer in the catalogue.")?;
+            let How::FlipperUpdate { url, sha256, size } = f.how else {
+                return Err(format!("{} isn't a firmware update.", f.title));
+            };
+            let to = cached(dirs, sha256, url);
+            ops.push(Op::Download { what: format!("Downloading {}", f.title), url: url.into(), sha256: Some(sha256.into()), size: Some(size), to: to.clone() });
+            to
+        }
+        Item::File(p) => p.clone(),
+        _ => return Err("That isn't a firmware update.".into()),
+    };
+    ops.push(Op::Hands {
+        text: "Before the firmware update: charge the Flipper (at least half full) and check its SD card is in. Once you press Done, don't unplug it or press its buttons until it's back to its normal screen.".into(),
+        highlight: Highlight::Port,
+        until: Until::Clicked,
+    });
+    ops.push(Op::FlipperUpdate { package });
+    ops.push(Op::Hands {
+        text: "The Flipper is now installing the update by itself; its screen shows the progress. Leave it plugged in until it's back to its normal screen (a few minutes), then press Done.".into(),
+        highlight: Highlight::None,
+        until: Until::Clicked,
+    });
+    Ok(ops)
+}
+
+/// Where a download with this SHA-256 is kept.
+fn cached(dirs: &Dirs, sha256: &str, name_from: &str) -> PathBuf {
+    let file = name_from.rsplit('/').next().unwrap_or("firmware");
+    dirs.cache.join(format!("{}-{file}", &sha256[..12]))
 }
 
 fn program_ops(board: Board, item: &Item, dirs: &Dirs) -> Result<Vec<Op>, String> {
@@ -568,9 +625,13 @@ fn catalog_ops(board: Board, f: &Fun, variant: Option<&str>, dirs: &Dirs) -> Res
                 fit.retain(|i| i.variant == v);
             }
             let img = fit.first().ok_or("There's no download of this for that board.")?;
-            let file_name = img.url.rsplit('/').next().unwrap_or("firmware");
-            let to = dirs.cache.join(format!("{}-{file_name}", &img.sha256[..12]));
+            let mut to = cached(dirs, img.sha256, img.url);
             let mut ops = vec![Op::Download { what: format!("Downloading {}", f.title), url: img.url.into(), sha256: Some(img.sha256.into()), size: Some(img.size), to: to.clone() }];
+            if let Some(m) = img.inside {
+                let out = cached(dirs, m.sha256, m.name);
+                ops.push(Op::Unzip { zip: to, member: m.name.into(), sha256: m.sha256.into(), size: m.size, to: out.clone() });
+                to = out;
+            }
             match img.kind {
                 ImageKind::Uf2 => {
                     ops.push(bootsel(board));
@@ -596,7 +657,7 @@ fn catalog_ops(board: Board, f: &Fun, variant: Option<&str>, dirs: &Dirs) -> Res
                 Op::PickBuild { choices, dir },
             ])
         }
-        How::FlipperFiles { .. } => Err("Those are Flipper files.".into()),
+        How::FlipperUpdate { .. } | How::FlipperFiles { .. } => Err("That's for a Flipper.".into()),
     }
 }
 
@@ -783,6 +844,8 @@ pub fn describe(op: &Op) -> String {
         Op::Trust { .. } => "Checking you want this project".into(),
         Op::ContainerBuild { .. } => "Building it in a sealed container and writing it (first time can take 10 minutes)".into(),
         Op::OnlineSketch { .. } => "Building the sketch and writing it".into(),
+        Op::Unzip { .. } => "Unpacking the firmware and checking it".into(),
+        Op::FlipperUpdate { .. } => "Copying the update to the Flipper and starting it (several minutes)".into(),
         Op::FlipperFileFrom { dest, .. } => format!("Copying it to {dest} on the Flipper"),
     }
 }
@@ -922,6 +985,39 @@ mod tests {
         assert!(files.iter().all(|(p, _)| p.starts_with("/ext/music_player/") && p.ends_with(".fmf")));
         assert_eq!(safe_name("../../evil name.fmf"), "_.._evil_name.fmf");
         assert_eq!(flipper_dir("x.sub"), Some("/ext/subghz"));
+    }
+
+    #[test]
+    fn a_zipped_download_is_unpacked_before_it_is_copied() {
+        let mut q = Queue::default();
+        q.add(Board::Pico2, Item::Catalog { id: "meshtastic", variant: Some("Pico 2 W (with Wi-Fi)") }).unwrap();
+        let ops = plan(Board::Pico2, &q, &dirs(), "t").unwrap();
+        assert!(matches!(&ops[0], Op::Download { url, .. } if url.ends_with(".zip")));
+        let Op::Unzip { member, to, .. } = &ops[1] else { panic!("{:?}", ops[1]) };
+        assert!(member.contains("pico2w"));
+        assert!(matches!(&ops[3], Op::CopyUf2 { file } if file == to));
+    }
+
+    #[test]
+    fn a_flipper_update_is_downloaded_then_asks_about_the_battery_and_goes_last() {
+        let mut q = Queue::default();
+        q.add(Board::FlipperZero, cat("flipper-songs")).unwrap();
+        q.add(Board::FlipperZero, cat("flipper-unleashed")).unwrap();
+        // A second firmware takes the first one's place.
+        assert!(q.add(Board::FlipperZero, cat("flipper-momentum")).unwrap().is_some());
+        let ops = plan(Board::FlipperZero, &q, &dirs(), "t").unwrap();
+        let at = |f: fn(&Op) -> bool| ops.iter().position(f).unwrap();
+        let songs = at(|o| matches!(o, Op::FlipperFiles { .. }));
+        let download = at(|o| matches!(o, Op::Download { url, .. } if url.contains("mntm-012")));
+        let ask = at(|o| matches!(o, Op::Hands { text, until: Until::Clicked, .. } if text.contains("charge") && text.contains("unplug")));
+        let update = at(|o| matches!(o, Op::FlipperUpdate { .. }));
+        assert!(songs < download && download < ask && ask < update);
+        // An update file the person downloaded themselves works the same way.
+        let mut q = Queue::default();
+        q.add(Board::FlipperZero, Item::File("/d/flipper-z-f7-update-1.tgz".into())).unwrap();
+        let ops = plan(Board::FlipperZero, &q, &dirs(), "t").unwrap();
+        assert!(ops.iter().any(|o| matches!(o, Op::FlipperUpdate { package } if package.ends_with("flipper-z-f7-update-1.tgz"))));
+        assert!(q.add(Board::Pico, Item::File("/d/x.tgz".into())).is_err());
     }
 
     #[test]

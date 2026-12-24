@@ -37,5 +37,6 @@ void loop() {
   if (millis() - last > 5000) {
     last = millis();
     Serial.printf("WIFI %s PASSWORD %s ADDRESS http://%s\n", ssid, pass, WiFi.softAPIP().toString().c_str());
+    Serial.printf("Open http://%s/\n", WiFi.softAPIP().toString().c_str());
   }
 }

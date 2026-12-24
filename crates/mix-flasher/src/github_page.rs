@@ -176,7 +176,7 @@ impl GithubPage {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let who = myrepos::signed_in_as();
-            let res = if who.is_some() || which("gh") { myrepos::load(fb_core::deps::family() == fb_core::deps::Family::Arch) } else { Err("The GitHub tool isn't installed. Open Setup and press Install next to \u{201c}GitHub CLI\u{201d}.".into()) };
+            let res = if who.is_some() || which("gh") { myrepos::load(fb_core::deps::family() == fb_core::deps::Family::Arch) } else { Err("The GitHub tool isn't installed. Open Setup, tick \u{201c}GitHub CLI\u{201d} and press Install selected.".into()) };
             let _ = tx.send((who, res));
         });
         let p = self.clone();

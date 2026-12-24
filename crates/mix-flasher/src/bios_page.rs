@@ -343,7 +343,7 @@ impl BiosPage {
         let st = self.st.borrow();
         let (icon, text) = match &st.programmer {
             None => ("dialog-information-symbolic", "CH341A: not plugged in.".to_string()),
-            Some(d) if !d.accessible => ("dialog-warning-symbolic", "CH341A found, but Mix Flasher isn't allowed to open it yet. Open Setup, press Install next to \u{201c}Permission for your boards and programmer\u{201d}, then unplug it and plug it back in.".to_string()),
+            Some(d) if !d.accessible => ("dialog-warning-symbolic", "CH341A found, but Mix Flasher isn't allowed to open it yet. Open Setup, tick \u{201c}Permission for your boards and programmer\u{201d} and press Install selected, then unplug it and plug it back in.".to_string()),
             Some(d) => ("emblem-ok-symbolic", format!("CH341A plugged in (port {}).{}", d.port, if st.programmers > 1 { " More than one is plugged in: unplug the ones you aren't using." } else { "" })),
         };
         let row = adw::ActionRow::builder().title(text).title_lines(0).use_markup(false).build();

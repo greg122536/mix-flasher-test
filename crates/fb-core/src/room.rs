@@ -359,7 +359,9 @@ const PITCH_LIMIT: f32 = 1.55; // just under straight up/down
 
 pub fn preset(room: &Room, p: Preset) -> View {
     use std::f32::consts::{FRAC_PI_2, PI};
-    let dist = room.width.max(room.depth) * 1.15 + 1.5;
+    // Outdoors, stand far enough back to see over the trees.
+    let tallest = if room.outdoor { room.items.iter().map(|i| i.h).fold(0.0, f32::max) } else { 0.0 };
+    let dist = room.width.max(room.depth) * 1.15 + 1.5 + tallest;
     let (yaw, pitch) = match p {
         Preset::Top => (0.0, PITCH_LIMIT),
         Preset::Underneath => (0.0, -PITCH_LIMIT),
@@ -374,7 +376,8 @@ pub fn preset(room: &Room, p: Preset) -> View {
 
 /// Eye height when walking.
 pub const EYE: f32 = 1.6;
-const BODY: f32 = 0.25;
+/// How much room a walker takes up (radius, metres).
+pub const BODY: f32 = 0.25;
 
 /// Where to start walking: the first open spot near the room's centre.
 pub fn walk_start(room: &Room) -> View {
@@ -412,6 +415,10 @@ impl View {
     }
     /// Walk forward/back and sideways (metres), sliding along walls and furniture.
     pub fn step(self, room: &Room, forward: f32, right: f32) -> View {
+        self.step_with(|x, z| room.walkable(x, z, BODY), forward, right)
+    }
+    /// [`View::step`] with your own idea of where someone can stand.
+    pub fn step_with(self, open: impl Fn(f32, f32) -> bool, forward: f32, right: f32) -> View {
         let View::Walk { x, z, yaw, pitch } = self else { return self };
         let (s, c) = yaw.sin_cos();
         // Forward is +z when yaw is 0; right is +x... seen from above with x to the right.
@@ -419,10 +426,10 @@ impl View {
         let dz = forward * c - right * s;
         let mut nx = x;
         let mut nz = z;
-        if room.walkable(x + dx, z, BODY) {
+        if open(x + dx, z) {
             nx = x + dx;
         }
-        if room.walkable(nx, z + dz, BODY) {
+        if open(nx, z + dz) {
             nz = z + dz;
         }
         View::Walk { x: nx, z: nz, yaw, pitch }
@@ -537,21 +544,58 @@ pub struct Face {
     pub room_wall: bool,
 }
 
+/// An opening in a wall: 0 left (x=0), 1 right (x=width), 2 top of the plan (z=0), 3 bottom
+/// (z=depth), from and to in metres along that wall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Door {
+    pub wall: u8,
+    pub from: f32,
+    pub to: f32,
+}
+
+/// The solid stretches of a wall `len` long, once its doorways are cut out.
+#[must_use]
+pub fn wall_pieces(doors: &[Door], wall: u8, len: f32) -> Vec<(f32, f32)> {
+    let mut holes: Vec<(f32, f32)> = doors.iter().filter(|d| d.wall == wall).map(|d| (d.from.max(0.0), d.to.min(len))).collect();
+    holes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut at = 0.0;
+    for (from, to) in holes {
+        if from > at + 0.01 {
+            out.push((at, from));
+        }
+        at = f32::max(at, to);
+    }
+    if len > at + 0.01 {
+        out.push((at, len));
+    }
+    out
+}
+
 /// Floor, the four walls and every item as boxes.
 pub fn faces(room: &Room) -> Vec<Face> {
+    faces_with_doors(room, &[])
+}
+
+/// [`faces`], with openings in the walls.
+pub fn faces_with_doors(room: &Room, doors: &[Door]) -> Vec<Face> {
     let (w, d, h) = (room.width, room.depth, room.height);
     let v = V3::new;
     let ground = if room.outdoor { [0.22, 0.32, 0.18] } else { [0.30, 0.28, 0.26] };
     let mut out = vec![Face { pts: [v(0.0, 0.0, 0.0), v(w, 0.0, 0.0), v(w, 0.0, d), v(0.0, 0.0, d)], colour: ground, room_wall: false }];
     let wall = [0.40, 0.40, 0.43];
-    let walls = if room.outdoor { Vec::new() } else { vec![
-        [v(0.0, 0.0, 0.0), v(w, 0.0, 0.0), v(w, h, 0.0), v(0.0, h, 0.0)],
-        [v(0.0, 0.0, d), v(w, 0.0, d), v(w, h, d), v(0.0, h, d)],
-        [v(0.0, 0.0, 0.0), v(0.0, 0.0, d), v(0.0, h, d), v(0.0, h, 0.0)],
-        [v(w, 0.0, 0.0), v(w, 0.0, d), v(w, h, d), v(w, h, 0.0)],
-    ] };
-    for pts in walls {
-        out.push(Face { pts, colour: wall, room_wall: true });
+    if !room.outdoor {
+        for side in 0..4u8 {
+            for (p, q) in wall_pieces(doors, side, if side < 2 { d } else { w }) {
+                let pts = match side {
+                    0 => [v(0.0, 0.0, p), v(0.0, 0.0, q), v(0.0, h, q), v(0.0, h, p)],
+                    1 => [v(w, 0.0, p), v(w, 0.0, q), v(w, h, q), v(w, h, p)],
+                    2 => [v(p, 0.0, 0.0), v(q, 0.0, 0.0), v(q, h, 0.0), v(p, h, 0.0)],
+                    _ => [v(p, 0.0, d), v(q, 0.0, d), v(q, h, d), v(p, h, d)],
+                };
+                out.push(Face { pts, colour: wall, room_wall: true });
+            }
+        }
     }
     for it in &room.items {
         if it.kind == Kind::Tree {
@@ -559,13 +603,28 @@ pub fn faces(room: &Room) -> Vec<Face> {
             let r = trunk_radius(it);
             let trunk = Item { kind: Kind::Box, x: it.x, z: it.z, w: r * 2.0, d: r * 2.0, h: it.h * 0.35 };
             push_box(&mut out, &trunk, 0.0, [0.42, 0.30, 0.20]);
-            let canopy = Item { kind: Kind::Box, x: it.x, z: it.z, w: it.w, d: it.d, h: it.h * 0.65 };
-            push_box(&mut out, &canopy, it.h * 0.35, it.kind.colour());
+            push_canopy(&mut out, it);
         } else {
             push_box(&mut out, it, it.kind.base(), it.kind.colour());
         }
     }
     out
+}
+
+/// A tree's crown: wide at the bottom, narrow at the top (five faces).
+fn push_canopy(out: &mut Vec<Face>, it: &Item) {
+    let (y0, y1) = (it.h * 0.35, it.h);
+    let c = it.kind.colour();
+    let corners = |k: f32, y: f32| {
+        let (w, d) = (it.w / 2.0 * k, it.d / 2.0 * k);
+        [V3::new(it.x - w, y, it.z - d), V3::new(it.x + w, y, it.z - d), V3::new(it.x + w, y, it.z + d), V3::new(it.x - w, y, it.z + d)]
+    };
+    let (low, top) = (corners(1.0, y0), corners(0.2, y1));
+    out.push(Face { pts: top, colour: c, room_wall: false });
+    for (i, shade) in [0.85, 0.65, 0.8, 0.7].into_iter().enumerate() {
+        let j = (i + 1) % 4;
+        out.push(Face { pts: [low[i], low[j], top[j], top[i]], colour: [c[0] * shade, c[1] * shade, c[2] * shade], room_wall: false });
+    }
 }
 
 /// Five faces of a box (top and sides; the bottom is never seen from inside).

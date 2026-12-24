@@ -9,6 +9,7 @@ use fb_core::catalog::{self, Category, Fun};
 use fb_core::connect::{self, Board, Highlight, Status};
 use fb_core::devices::Device;
 use fb_core::install::{self, Dirs, Item, Lang, Queue, Until};
+use fb_core::opening::{self, Record, Seen};
 use fb_core::online::{self, Found, Repo};
 use fb_core::pictures::board_svg;
 use fb_core::runner::{self, Host};
@@ -28,6 +29,8 @@ enum Msg {
     Hands(String, Highlight),
     HandsDone,
     Confirm(String),
+    /// What the board said about its web page.
+    Board(Seen),
     Finished(Result<(), String>),
 }
 
@@ -110,6 +113,8 @@ pub struct ProjectsPage {
     online_note: gtk::Label,
     queue_title: gtk::Label,
     queue_list: gtk::ListBox,
+    /// "Things you've set up".
+    set_up: gtk::ListBox,
     note: gtk::Label,
     write: gtk::Button,
     board_pick: gtk::DropDown,
@@ -305,6 +310,9 @@ impl ProjectsPage {
         right.append(&note);
         right.append(&write);
         right.append(&progress);
+        let set_up = boxed();
+        right.append(&heading("Things you\u{2019}ve set up"));
+        right.append(&set_up);
         let right_scroll = gtk::ScrolledWindow::builder().child(&right).hscrollbar_policy(gtk::PolicyType::Never).build();
 
         let widget = gtk::Paned::builder().orientation(gtk::Orientation::Horizontal).start_child(&left_scroll).end_child(&right_scroll).position(560).build();
@@ -318,6 +326,7 @@ impl ProjectsPage {
             online_note,
             queue_title,
             queue_list,
+            set_up,
             note,
             write: write.clone(),
             board_pick: board_pick.clone(),
@@ -428,7 +437,41 @@ impl ProjectsPage {
             });
         }
         page.refresh();
+        page.refresh_set_up();
         page
+    }
+
+    fn refresh_set_up(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        let port: Rc<dyn Fn(Board) -> Option<String>> = Rc::new(move |b| {
+            let p = me.upgrade()?;
+            let st = p.state.borrow();
+            // Not while a write is using the port.
+            if st.running {
+                None
+            } else {
+                port_for(b, &st.devices)
+            }
+        });
+        crate::opened::fill(&self.set_up, &port);
+    }
+
+    /// After a good write: keeps and shows what's needed to open each new thing.
+    fn show_how_to_open(self: &Rc<Self>, board: Board, ids: &[&'static str], seen: &Seen) {
+        let date: String = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d").ok()).map(|s| s.to_string()).unwrap_or_default();
+        let mut problem = None;
+        let mut items = Vec::new();
+        for id in ids.iter().filter(|id| opening::find(id).is_some()) {
+            let record = Record::new(id, board, &date, seen);
+            if let Err(e) = opening::remember(&Dirs::data(), record.clone()) {
+                problem = Some(e);
+            }
+            items.push((record, seen.password.clone()));
+        }
+        if !items.is_empty() {
+            self.refresh_set_up();
+            crate::opened::finished(&self.widget, &items, problem.as_deref());
+        }
     }
 
     /// Called every second with what's plugged in.
@@ -525,6 +568,16 @@ impl ProjectsPage {
                     choices.push((format!("{} ({v})", b.name()), Rc::new(move || p.add_to(b, Item::Catalog { id: f.id, variant: Some(v) }))));
                 }
             }
+        }
+        if fb_core::wiring::guide_for(f).is_some() {
+            let b = gtk::Button::with_label("How to build it");
+            b.set_valign(gtk::Align::Center);
+            let chosen = self.state.borrow().board;
+            b.connect_clicked(move |b| crate::guide::open(b, f, chosen));
+            row.add_suffix(&b);
+        }
+        if let Some(extra) = crate::owner_page::extra(f.id) {
+            row.add_suffix(&extra);
         }
         row.add_suffix(&choice_button(if every_board { "Add to\u{2026}" } else { "Add" }, choices));
         row.upcast()
@@ -742,6 +795,8 @@ impl ProjectsPage {
             }
         };
         self.set_note("");
+        let ids: Vec<&'static str> = queue.items().into_iter().filter_map(|i| if let Item::Catalog { id, .. } = i { Some(*id) } else { None }).collect();
+        let mut seen = Seen::default();
         self.state.borrow_mut().running = true;
         self.refresh_queue();
         self.log.buffer().set_text("");
@@ -763,9 +818,12 @@ impl ProjectsPage {
                 if let Some(p) = host.port() {
                     let _ = tx.send(Msg::Say("--- The board says: ---".into()));
                     let t2 = tx.clone();
+                    let mut seen = Seen::default();
                     let _ = runner::read_lines(&p, 8, |l| {
+                        opening::read_line(&mut seen, l);
                         let _ = t2.send(Msg::Say(l.to_string()));
                     });
+                    let _ = tx.send(Msg::Board(seen));
                 }
             }
             let _ = tx.send(Msg::Finished(res));
@@ -789,7 +847,9 @@ impl ProjectsPage {
                         p.ask_text.set_text(&q);
                         p.ask_card.set_visible(true);
                     }
+                    Msg::Board(s) => seen = s,
                     Msg::Finished(res) => {
+                        let ok = res.is_ok();
                         p.hands_card.set_visible(false);
                         p.ask_card.set_visible(false);
                         p.bar.set_fraction(1.0);
@@ -800,6 +860,9 @@ impl ProjectsPage {
                         p.state.borrow_mut().running = false;
                         *p.reply.borrow_mut() = None;
                         p.refresh_queue();
+                        if ok {
+                            p.show_how_to_open(board, &ids, &seen);
+                        }
                         return glib::ControlFlow::Break;
                     }
                 }

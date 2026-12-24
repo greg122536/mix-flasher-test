@@ -1,0 +1,33 @@
+[Unit]
+Description=Mix Flasher hub: the Live view on the Pi's small touch screen
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/mix-flasher-hub
+Restart=on-failure
+RestartSec=5
+
+# Its own user, which can only draw on the screen, read the touch panel and use USB serial ports.
+User=mixhub
+Group=mixhub
+SupplementaryGroups=video input dialout
+
+# The room plan and what's learned live here, in a folder only this user can open.
+StateDirectory=mix-flasher-hub
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/mix-flasher-hub
+Environment=XDG_DATA_HOME=/var/lib/mix-flasher-hub
+Environment=XDG_CACHE_HOME=/var/lib/mix-flasher-hub/cache
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

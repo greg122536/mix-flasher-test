@@ -125,13 +125,21 @@ impl Hub {
     /// from: a packet claiming to be that sensor from anywhere else is dropped and you're warned,
     /// so another device on the network can't feed in fake people or a fake search result.
     pub fn ingest_from(&mut self, bytes: &[u8], now: f64, from: std::net::IpAddr) {
+        if self.accept(bytes, now, from).is_some() {
+            self.ingest(bytes, now, "wifi");
+        }
+    }
+
+    /// The checks of [`Hub::ingest_from`] on their own: the sensor's number if the packet is good
+    /// and from its usual address. For callers that pass it on to one of several hubs.
+    pub fn accept(&mut self, bytes: &[u8], now: f64, from: std::net::IpAddr) -> Option<u8> {
         let id = match parse(bytes) {
             Ok(Packet::Csi { node, .. } | Packet::Features { node, .. } | Packet::State { node, .. } | Packet::Wasm { node, .. }) => node,
             Ok(Packet::Vitals(v)) => v.node,
-            Ok(Packet::Other { .. }) => return,
+            Ok(Packet::Other { .. }) => return None,
             Err(_) => {
                 self.bad_packets += 1;
-                return;
+                return None;
             }
         };
         match self.pinned.get_mut(&id) {
@@ -144,13 +152,13 @@ impl Hub {
                     self.alerts.insert(0, (now, msg));
                     self.alerts.truncate(20);
                 }
-                return;
+                return None;
             }
             _ => {
                 self.pinned.insert(id, (from, now));
             }
         }
-        self.ingest(bytes, now, "wifi");
+        Some(id)
     }
 
     /// Takes one packet. `now` is seconds on any steady clock.
@@ -326,7 +334,7 @@ impl Hub {
         let peak = ids.iter().filter_map(|id| self.nodes.get(id)).map(|n| n.motion).fold(0.0, f32::max);
         let banner = if ids.is_empty() { Some("No sensors heard yet".to_string()) } else { None };
         let checks = self.search_status(now).map(|s| s.findings.iter().map(|f| (f.node, f.check)).collect()).unwrap_or_default();
-        Live { people, motion: peak, devices: self.devices.clone(), live_nodes: ids, banner, checks, alerts: self.alerts.iter().map(|a| a.1.clone()).collect(), heat, detail: self.detail, me: None }
+        Live { people, motion: peak, devices: self.devices.clone(), live_nodes: ids, banner, checks, alerts: self.alerts.iter().map(|a| a.1.clone()).collect(), heat, detail: self.detail, me: None, places: Vec::new(), worn: Vec::new() }
     }
 
     /// Averages each sensor's path reading, builds the map from the router-to-sensor paths, and
@@ -589,6 +597,25 @@ pub fn demo_packets(room: &Room, t: f64) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rescue_search_works_outdoors() {
+        let room = Room::from_text("area 40 30 12\nnode 1 2 1 2 45\nnode 2 30 1 2 315\n");
+        assert!(room.outdoor);
+        let mut hub = Hub::default();
+        hub.start_search(0.0);
+        let mut t = 0.0;
+        while t < SEARCH_SECS + 5.0 {
+            for p in demo_packets(&room, t) {
+                hub.ingest(&p, t, "demo");
+            }
+            t += 0.05;
+        }
+        let st = hub.search_status(t).unwrap();
+        assert_eq!(st.findings.len(), 2);
+        assert!(st.findings.iter().any(|f| f.breathing.is_some()), "{st:?}");
+        assert!(!hub.live(&room, t).people.is_empty());
+    }
 
     #[test]
     fn a_sensor_cant_be_faked_from_another_address() {

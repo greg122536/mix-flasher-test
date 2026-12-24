@@ -70,6 +70,17 @@ pub struct Image {
     pub sha256: &'static str,
     pub size: u64,
     pub kind: ImageKind,
+    /// Set when `url` is a .zip: the firmware file to take out of it. `sha256` and `size` are
+    /// then the .zip's.
+    pub inside: Option<Member>,
+}
+
+/// One file in a downloaded .zip, checked again after it's taken out.
+#[derive(Debug, Clone, Copy)]
+pub struct Member {
+    pub name: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
 }
 
 /// One PlatformIO build of a source project.
@@ -89,6 +100,9 @@ pub enum How {
     Images(&'static [Image]),
     /// A PlatformIO project fetched at a pinned commit and built here.
     Source { repo: &'static str, tag: &'static str, commit: &'static str, envs: &'static [PioEnv] },
+    /// A Flipper firmware update package (.tgz), copied to the SD card and installed by the
+    /// Flipper itself.
+    FlipperUpdate { url: &'static str, sha256: &'static str, size: u64 },
     /// Files copied onto a Flipper's SD card.
     FlipperFiles { dir: &'static str, files: &'static [SrcFile] },
 }
@@ -146,6 +160,8 @@ pub static FUN: &[Fun] = &[
         how: How::Sketch { name: "distance-display", files: &[SrcFile { path: "distance-display/distance-display.ino", body: include_str!("../../../projects/fun/uno/distance-display/distance-display.ino") }], libs: &[Lib { name: "LiquidCrystal", version: "1.0.7" }], wifi: false } },
     Fun { id: "uno-theremin", title: "Hand theremin", categories: &[Category::Sound], boards: &[Board::Uno], summary: "Wave your hand over the ultrasonic sensor to play notes, like a theremin.", parts: &["HC-SR04 ultrasonic sensor", "passive buzzer"], keywords: "music instrument ultrasonic buzzer", source: Source::BuiltIn,
         how: How::Sketch { name: "theremin", files: &[SrcFile { path: "theremin/theremin.ino", body: include_str!("../../../projects/fun/uno/theremin/theremin.ino") }], libs: &[], wifi: false } },
+    Fun { id: "uno-wall-wire-finder", title: "Wall wire finder", categories: &[Category::Sensors, Category::Tools], boards: &[Board::Uno], summary: "Senses the hum of live mains cables in a wall, without touching them. Use it with the wall scan in the Live view. A hint only: never drill because of it.", parts: &["10 cm piece of wire", "10 megohm resistor"], keywords: "mains cable wire wall detector live voltage stud scan", source: Source::BuiltIn,
+        how: How::Sketch { name: "wall-wire-finder", files: &[SrcFile { path: "wall-wire-finder/wall-wire-finder.ino", body: include_str!("../../../projects/fun/uno/wall-wire-finder/wall-wire-finder.ino") }], libs: &[], wifi: false } },
     Fun { id: "uno-servo-radar", title: "Servo radar", categories: &[Category::Sensors], boards: &[Board::Uno], summary: "A servo sweeps the ultrasonic sensor back and forth and draws what it finds.", parts: &["SG90 servo", "HC-SR04 ultrasonic sensor"], keywords: "radar sonar servo scan", source: Source::BuiltIn,
         how: How::Sketch { name: "servo-radar", files: &[SrcFile { path: "servo-radar/servo-radar.ino", body: include_str!("../../../projects/fun/uno/servo-radar/servo-radar.ino") }], libs: &[Lib { name: "Servo", version: "1.3.0" }], wifi: false } },
     Fun { id: "uno-dice", title: "Electronic dice", categories: &[Category::Games], boards: &[Board::Uno], summary: "Press the button: the digit rolls, slows down and lands on 1 to 6.", parts: &["1-digit 7-segment display", "button", "7 x 220 Ω resistors"], keywords: "dice random seven segment display", source: Source::BuiltIn,
@@ -168,6 +184,8 @@ pub static FUN: &[Fun] = &[
         how: How::Sketch { name: "reaction-game", files: &[SrcFile { path: "reaction-game/reaction-game.ino", body: include_str!("../../../projects/fun/esp32/reaction-game/reaction-game.ino") }, SrcFile { path: "reaction-game/board_light.h", body: include_str!("../../../projects/fun/esp32/reaction-game/board_light.h") }], libs: &[], wifi: false } },
     Fun { id: "esp-air-busyness", title: "How busy is the air?", categories: &[Category::Wireless, Category::Sensors], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "Counts the Wi-Fi networks around you and shows which channels are crowded. Only listens.", parts: &[], keywords: "wifi scanner channels signal", source: Source::BuiltIn,
         how: How::Sketch { name: "air-busyness", files: &[SrcFile { path: "air-busyness/air-busyness.ino", body: include_str!("../../../projects/fun/esp32/air-busyness/air-busyness.ino") }, SrcFile { path: "air-busyness/board_light.h", body: include_str!("../../../projects/fun/esp32/air-busyness/board_light.h") }], libs: &[], wifi: false } },
+    Fun { id: "esp-wall-wire-finder", title: "Wall wire finder", categories: &[Category::Sensors, Category::Tools], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "Senses the hum of live mains cables in a wall, without touching them. Use it with the wall scan in the Live view. A hint only: never drill because of it.", parts: &["10 cm piece of wire (GPIO 34 on the original ESP32, GPIO 1 on the others)", "10 megohm resistor"], keywords: "mains cable wire wall detector live voltage stud scan", source: Source::BuiltIn,
+        how: How::Sketch { name: "wall-wire-finder", files: &[SrcFile { path: "wall-wire-finder/wall-wire-finder.ino", body: include_str!("../../../projects/fun/esp32/wall-wire-finder/wall-wire-finder.ino") }, SrcFile { path: "wall-wire-finder/board_light.h", body: include_str!("../../../projects/fun/esp32/wall-wire-finder/board_light.h") }], libs: &[], wifi: false } },
     Fun { id: "esp-bluetooth-name-tag", title: "Bluetooth name tag", categories: &[Category::Wireless], boards: &[Board::Esp32, Board::Esp32S3, Board::Esp32C3, Board::Esp32C6, Board::Esp32C5], summary: "The board shows up in your phone's Bluetooth list with a name you choose.", parts: &[], keywords: "bluetooth ble beacon name", source: Source::BuiltIn,
         how: How::Sketch { name: "bluetooth-name-tag", files: &[SrcFile { path: "bluetooth-name-tag/bluetooth-name-tag.ino", body: include_str!("../../../projects/fun/esp32/bluetooth-name-tag/bluetooth-name-tag.ino") }, SrcFile { path: "bluetooth-name-tag/board_light.h", body: include_str!("../../../projects/fun/esp32/bluetooth-name-tag/board_light.h") }], libs: &[], wifi: false } },
     Fun { id: "esp-touch-piano", title: "Touch piano", categories: &[Category::Sound], boards: &[Board::Esp32, Board::Esp32S3], summary: "Touch wires to play notes. Needs a board with touch pins: the original ESP32 or the S3.", parts: &["8 short wires", "passive buzzer"], keywords: "music touch piano capacitive", source: Source::BuiltIn,
@@ -196,13 +214,13 @@ pub static FUN: &[Fun] = &[
         keywords: "python micropython circuitpython code.py repl beginner",
         source: CP_HOME,
         how: How::Images(&[
-            Image { board: Board::Pico, variant: "Pico (no Wi-Fi)", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico/en_US/adafruit-circuitpython-raspberry_pi_pico-en_US-10.3.2.uf2", sha256: "e62df4b66a4f2f68c5920dbca151e1a2caccb66bd1de7545e8d3fe19cfc7b913", size: 1_959_424, kind: ImageKind::Uf2 },
-            Image { board: Board::Pico, variant: "Pico W (with Wi-Fi)", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico_w/en_US/adafruit-circuitpython-raspberry_pi_pico_w-en_US-10.3.2.uf2", sha256: "c8c117622ce73a8d9ff665b635a8a6d968c9868b51b8fed6cbf448416bafa75a", size: 3_069_952, kind: ImageKind::Uf2 },
-            Image { board: Board::Pico2, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico2/en_US/adafruit-circuitpython-raspberry_pi_pico2-en_US-10.3.2.uf2", sha256: "9d3372b23115977950769363390f2f97dac8b8cc3eb6853be47d5911c988e875", size: 1_834_496, kind: ImageKind::Uf2 },
-            Image { board: Board::Esp32S3, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32s3_devkitc_1_n8r8/en_US/adafruit-circuitpython-espressif_esp32s3_devkitc_1_n8r8-en_US-10.3.2.bin", sha256: "ba4f31ce314f7843b7a7a216e6e7b650b553b445fb67e7b53d08874bc8bb54a8", size: 2_012_544, kind: ImageKind::EspFull },
-            Image { board: Board::Esp32C3, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32c3_devkitm_1_n4/en_US/adafruit-circuitpython-espressif_esp32c3_devkitm_1_n4-en_US-10.3.2.bin", sha256: "b23fa8a3439bb546c6877907950231a2b58dc0073072bf26b1f407595b665c8c", size: 1_883_280, kind: ImageKind::EspFull },
-            Image { board: Board::Esp32C6, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32c6_devkitc_1_n8/en_US/adafruit-circuitpython-espressif_esp32c6_devkitc_1_n8-en_US-10.3.2.bin", sha256: "ba689cfb8d1c9dc912cb0bfa21457456fa988e4fcfb5bd87bca20cedfabe41bd", size: 2_047_520, kind: ImageKind::EspFull },
-            Image { board: Board::Esp32, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32_devkitc_v4_wroom_32e/en_US/adafruit-circuitpython-espressif_esp32_devkitc_v4_wroom_32e-en_US-10.3.2.bin", sha256: "0b1c7a9b5451b285769b2b9c837f80d64f0996e009fe7e7624a49b74e137dcd5", size: 1_810_976, kind: ImageKind::EspFull },
+            Image { board: Board::Pico, variant: "Pico (no Wi-Fi)", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico/en_US/adafruit-circuitpython-raspberry_pi_pico-en_US-10.3.2.uf2", sha256: "e62df4b66a4f2f68c5920dbca151e1a2caccb66bd1de7545e8d3fe19cfc7b913", size: 1_959_424, kind: ImageKind::Uf2, inside: None },
+            Image { board: Board::Pico, variant: "Pico W (with Wi-Fi)", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico_w/en_US/adafruit-circuitpython-raspberry_pi_pico_w-en_US-10.3.2.uf2", sha256: "c8c117622ce73a8d9ff665b635a8a6d968c9868b51b8fed6cbf448416bafa75a", size: 3_069_952, kind: ImageKind::Uf2, inside: None },
+            Image { board: Board::Pico2, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/raspberry_pi_pico2/en_US/adafruit-circuitpython-raspberry_pi_pico2-en_US-10.3.2.uf2", sha256: "9d3372b23115977950769363390f2f97dac8b8cc3eb6853be47d5911c988e875", size: 1_834_496, kind: ImageKind::Uf2, inside: None },
+            Image { board: Board::Esp32S3, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32s3_devkitc_1_n8r8/en_US/adafruit-circuitpython-espressif_esp32s3_devkitc_1_n8r8-en_US-10.3.2.bin", sha256: "ba4f31ce314f7843b7a7a216e6e7b650b553b445fb67e7b53d08874bc8bb54a8", size: 2_012_544, kind: ImageKind::EspFull, inside: None },
+            Image { board: Board::Esp32C3, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32c3_devkitm_1_n4/en_US/adafruit-circuitpython-espressif_esp32c3_devkitm_1_n4-en_US-10.3.2.bin", sha256: "b23fa8a3439bb546c6877907950231a2b58dc0073072bf26b1f407595b665c8c", size: 1_883_280, kind: ImageKind::EspFull, inside: None },
+            Image { board: Board::Esp32C6, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32c6_devkitc_1_n8/en_US/adafruit-circuitpython-espressif_esp32c6_devkitc_1_n8-en_US-10.3.2.bin", sha256: "ba689cfb8d1c9dc912cb0bfa21457456fa988e4fcfb5bd87bca20cedfabe41bd", size: 2_047_520, kind: ImageKind::EspFull, inside: None },
+            Image { board: Board::Esp32, variant: "", url: "https://adafruit-circuit-python.s3.amazonaws.com/bin/espressif_esp32_devkitc_v4_wroom_32e/en_US/adafruit-circuitpython-espressif_esp32_devkitc_v4_wroom_32e-en_US-10.3.2.bin", sha256: "0b1c7a9b5451b285769b2b9c837f80d64f0996e009fe7e7624a49b74e137dcd5", size: 1_810_976, kind: ImageKind::EspFull, inside: None },
         ]),
     },
     Fun {
@@ -215,8 +233,8 @@ pub static FUN: &[Fun] = &[
         keywords: "swd debugger cmsis-dap openocd probe-rs picoprobe uart",
         source: Source::Project { by: "Raspberry Pi", home: "https://github.com/raspberrypi/debugprobe", licence: "MIT" },
         how: How::Images(&[
-            Image { board: Board::Pico, variant: "", url: "https://github.com/raspberrypi/debugprobe/releases/download/debugprobe-v2.2.3/debugprobe_on_pico.uf2", sha256: "a79f2c7889e40eda515a6828ede912e0eb72a08cc811f41c78aa5019dd5a05d6", size: 77_312, kind: ImageKind::Uf2 },
-            Image { board: Board::Pico2, variant: "", url: "https://github.com/raspberrypi/debugprobe/releases/download/debugprobe-v2.2.3/debugprobe_on_pico2.uf2", sha256: "86261312c38b29aaa6a7e534bdfa614588028257c8d720149258ffb0169d52c5", size: 72_704, kind: ImageKind::Uf2 },
+            Image { board: Board::Pico, variant: "", url: "https://github.com/raspberrypi/debugprobe/releases/download/debugprobe-v2.2.3/debugprobe_on_pico.uf2", sha256: "a79f2c7889e40eda515a6828ede912e0eb72a08cc811f41c78aa5019dd5a05d6", size: 77_312, kind: ImageKind::Uf2, inside: None },
+            Image { board: Board::Pico2, variant: "", url: "https://github.com/raspberrypi/debugprobe/releases/download/debugprobe-v2.2.3/debugprobe_on_pico2.uf2", sha256: "86261312c38b29aaa6a7e534bdfa614588028257c8d720149258ffb0169d52c5", size: 72_704, kind: ImageKind::Uf2, inside: None },
         ]),
     },
     Fun {
@@ -228,7 +246,7 @@ pub static FUN: &[Fun] = &[
         parts: &["arcade buttons or any push buttons", "wires"],
         keywords: "gamepad controller arcade fightstick hitbox usb xinput switch",
         source: Source::Project { by: "Open Stick Community", home: "https://gp2040-ce.info", licence: "MIT" },
-        how: How::Images(&[Image { board: Board::Pico, variant: "", url: "https://github.com/OpenStickCommunity/GP2040-CE/releases/download/v0.7.12/GP2040-CE_0.7.12_Pico.uf2", sha256: "bbbb3dab7e5d1d1ccdb37de12b74e974862381b71e3d3c9a60cc574b9f93d8fe", size: 2_426_880, kind: ImageKind::Uf2 }]),
+        how: How::Images(&[Image { board: Board::Pico, variant: "", url: "https://github.com/OpenStickCommunity/GP2040-CE/releases/download/v0.7.12/GP2040-CE_0.7.12_Pico.uf2", sha256: "bbbb3dab7e5d1d1ccdb37de12b74e974862381b71e3d3c9a60cc574b9f93d8fe", size: 2_426_880, kind: ImageKind::Uf2, inside: None }]),
     },
     Fun {
         id: "wled",
@@ -288,6 +306,48 @@ pub static FUN: &[Fun] = &[
             envs: &[PioEnv { board: Board::Esp32S3, env: "s3-devkit", flash_mb: None }],
         },
     },
+    Fun {
+        id: "meshtastic",
+        title: "Meshtastic (off-grid radio messages)",
+        categories: &[Category::Wireless],
+        boards: &[Board::Pico, Board::Pico2],
+        summary: "Send short text messages without phone signal or internet. It needs a LoRa radio wired to the Pico: without one it starts but can't send or receive anything. Set your region before using the radio. Version 2.8.3.",
+        parts: &["SX1262 LoRa radio with antenna (e.g. Waveshare's Pico LoRa SX1262 board: SCK GP10, MOSI GP11, MISO GP12, CS GP3, RESET GP15, DIO1 GP20, BUSY GP2)"],
+        keywords: "meshtastic lora mesh radio messenger off-grid sx1262",
+        source: Source::Project { by: "Meshtastic", home: "https://meshtastic.org", licence: "GPL-3.0" },
+        how: How::Images(&[
+            Image { board: Board::Pico, variant: "Pico (no Wi-Fi)", url: "https://github.com/meshtastic/firmware/releases/download/v2.8.3.65961e2/firmware-rp2040-2.8.3.65961e2.zip", sha256: "93af381b12546d675ffd1fc2c019572f45a8558ecdd8236b8446441e0d655c14", size: 3_139_505, kind: ImageKind::Uf2,
+                inside: Some(Member { name: "firmware-pico-2.8.3.65961e2.uf2", sha256: "37a66760b397e5072581f1a84b946bb7296ae673e8aa2aa40e285319b77d8d8f", size: 1_560_064 }) },
+            Image { board: Board::Pico, variant: "Pico W (with Wi-Fi)", url: "https://github.com/meshtastic/firmware/releases/download/v2.8.3.65961e2/firmware-rp2040-2.8.3.65961e2.zip", sha256: "93af381b12546d675ffd1fc2c019572f45a8558ecdd8236b8446441e0d655c14", size: 3_139_505, kind: ImageKind::Uf2,
+                inside: Some(Member { name: "firmware-picow-2.8.3.65961e2.uf2", sha256: "963749093ae3da299905b60bf084eecf4401726b57efdb238ce97842c730a679", size: 2_496_512 }) },
+            Image { board: Board::Pico2, variant: "Pico 2 (no Wi-Fi)", url: "https://github.com/meshtastic/firmware/releases/download/v2.8.3.65961e2/firmware-rp2350-2.8.3.65961e2.zip", sha256: "d96c93e9101f655de52a3780a07f59e1ab1713e9bcfe9c33faa8e39f589b0e8e", size: 1_956_400, kind: ImageKind::Uf2,
+                inside: Some(Member { name: "firmware-pico2-2.8.3.65961e2.uf2", sha256: "ea900a4238261607968e181704dcd24c21c51cb5b6b9a1d800684c2d488c92a8", size: 1_531_392 }) },
+            Image { board: Board::Pico2, variant: "Pico 2 W (with Wi-Fi)", url: "https://github.com/meshtastic/firmware/releases/download/v2.8.3.65961e2/firmware-rp2350-2.8.3.65961e2.zip", sha256: "d96c93e9101f655de52a3780a07f59e1ab1713e9bcfe9c33faa8e39f589b0e8e", size: 1_956_400, kind: ImageKind::Uf2,
+                inside: Some(Member { name: "firmware-pico2w-2.8.3.65961e2.uf2", sha256: "8c70e2ff52dbe70cec4816b8d898e78b181fccef707eb9fe0783c3ae24c47961", size: 2_447_872 }) },
+        ]),
+    },
+    Fun {
+        id: "flipper-unleashed",
+        title: "Unleashed firmware (community-made)",
+        categories: &[Category::Tools],
+        boards: &[Board::FlipperZero],
+        summary: "Replaces the Flipper's firmware with Unleashed, made by volunteers, not by Flipper Devices. It adds protocols and features; follow your country's radio rules. To go back, add the official update file (.tgz) as a file, or use qFlipper. Version unlshd-098.",
+        parts: &["microSD card in the Flipper"],
+        keywords: "firmware update unleashed custom community cfw",
+        source: Source::Project { by: "DarkFlippers (community)", home: "https://github.com/DarkFlippers/unleashed-firmware", licence: "GPL-3.0" },
+        how: How::FlipperUpdate { url: "https://github.com/DarkFlippers/unleashed-firmware/releases/download/unlshd-098/flipper-z-f7-update-unlshd-098.tgz", sha256: "b219189afcb201671502cdf0fb8ce7e2a40a81d3951caaf2997f57244605d891", size: 5_255_127 },
+    },
+    Fun {
+        id: "flipper-momentum",
+        title: "Momentum firmware (community-made)",
+        categories: &[Category::Tools],
+        boards: &[Board::FlipperZero],
+        summary: "Replaces the Flipper's firmware with Momentum, made by volunteers, not by Flipper Devices. It adds themes, settings and apps; follow your country's radio rules. To go back, add the official update file (.tgz) as a file, or use qFlipper. Version mntm-012.",
+        parts: &["microSD card in the Flipper"],
+        keywords: "firmware update momentum custom community cfw",
+        source: Source::Project { by: "Next-Flip (community)", home: "https://github.com/Next-Flip/Momentum-Firmware", licence: "GPL-3.0" },
+        how: How::FlipperUpdate { url: "https://github.com/Next-Flip/Momentum-Firmware/releases/download/mntm-012/flipper-z-f7-update-mntm-012.tgz", sha256: "1d9e1e600c8680172ff6f6913ca0b12484e7d45adbc72a66552e534784c8c1a7", size: 11_956_816 },
+    },
 ];
 
 /// arduino-cli board name for a sketch.
@@ -308,14 +368,19 @@ pub fn fqbn(board: Board, wifi: bool) -> Option<&'static str> {
     })
 }
 
+/// Every entry: the built-in ones, then the owner's own.
+pub fn all() -> impl Iterator<Item = &'static Fun> {
+    FUN.iter().chain(crate::owner::OWN.iter())
+}
+
 #[must_use]
 pub fn find(id: &str) -> Option<&'static Fun> {
-    FUN.iter().find(|f| f.id == id)
+    all().find(|f| f.id == id)
 }
 
 /// Everything for one board.
 pub fn for_board(board: Board) -> impl Iterator<Item = &'static Fun> {
-    FUN.iter().filter(move |f| f.boards.contains(&board))
+    all().filter(move |f| f.boards.contains(&board))
 }
 
 /// Search the catalogue. With `board`, only entries for that board; without, every board.
@@ -324,8 +389,7 @@ pub fn for_board(board: Board) -> impl Iterator<Item = &'static Fun> {
 #[must_use]
 pub fn search(board: Option<Board>, query: &str, category: Option<Category>) -> Vec<&'static Fun> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    let mut hits: Vec<(u32, &'static Fun)> = FUN
-        .iter()
+    let mut hits: Vec<(u32, &'static Fun)> = all()
         .filter(|f| board.is_none_or(|b| f.boards.contains(&b)))
         .filter(|f| category.is_none_or(|c| f.categories.contains(&c)))
         .filter_map(|f| {
@@ -369,7 +433,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_every_board_has_something() {
         let mut seen = HashSet::new();
-        for f in FUN {
+        for f in all() {
             assert!(seen.insert(f.id), "duplicate {}", f.id);
             assert!(!f.boards.is_empty() && !f.categories.is_empty(), "{}", f.id);
         }
@@ -380,7 +444,7 @@ mod tests {
 
     #[test]
     fn sketches_are_named_after_their_folder_and_have_a_board_name() {
-        for f in FUN {
+        for f in all() {
             if let How::Sketch { name, files, wifi, .. } = f.how {
                 assert_eq!(files[0].path, format!("{name}/{name}.ino"));
                 assert!(files.iter().all(|s| s.path.starts_with(&format!("{name}/")) && !s.body.trim().is_empty()));
@@ -391,12 +455,32 @@ mod tests {
         }
     }
 
+    /// The projects' own download places.
+    fn known_host(url: &str) -> bool {
+        [
+            "https://adafruit-circuit-python.s3.amazonaws.com/bin/",
+            "https://github.com/raspberrypi/debugprobe/releases/download/",
+            "https://github.com/OpenStickCommunity/GP2040-CE/releases/download/",
+            "https://github.com/meshtastic/firmware/releases/download/",
+            "https://github.com/DarkFlippers/unleashed-firmware/releases/download/",
+            "https://github.com/Next-Flip/Momentum-Firmware/releases/download/",
+        ]
+        .iter()
+        .any(|p| url.starts_with(p))
+    }
+
     #[test]
     fn downloads_are_pinned_and_cover_every_listed_board() {
-        for f in FUN {
+        for f in all() {
             match f.how {
                 How::Images(imgs) => {
                     for i in imgs {
+                        assert!(known_host(i.url), "{}", i.url);
+                        assert_eq!(i.inside.is_some(), i.url.ends_with(".zip"), "{}", i.url);
+                        if let Some(m) = i.inside {
+                            assert!(m.size > 0 && m.sha256.len() == 64 && m.sha256.chars().all(|c| c.is_ascii_hexdigit()), "{}", m.name);
+                            assert!(crate::install::safe_name(m.name) == m.name && m.name.ends_with(".uf2"), "{}", m.name);
+                        }
                         assert_eq!(i.sha256.len(), 64, "{}", i.url);
                         assert!(i.sha256.chars().all(|c| c.is_ascii_hexdigit()));
                         assert!(i.url.starts_with("https://") && i.size > 0);
@@ -407,6 +491,12 @@ mod tests {
                     for b in f.boards {
                         assert!(imgs.iter().any(|i| i.board == *b), "{} has no image for {b:?}", f.id);
                     }
+                }
+                How::FlipperUpdate { url, sha256, size } => {
+                    assert!(known_host(url) && url.ends_with(".tgz") && size > 0, "{url}");
+                    assert!(sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit()), "{url}");
+                    assert_eq!(f.boards, [Board::FlipperZero]);
+                    assert!(f.title.contains("community-made"), "{}", f.title);
                 }
                 How::Source { repo, commit, envs, .. } => {
                     assert!(repo.starts_with("https://github.com/") && commit.len() == 40);

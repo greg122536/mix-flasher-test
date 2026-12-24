@@ -10,6 +10,7 @@ use fb_core::helper;
 use fb_core::install::{sha256_file, Dirs};
 use fb_core::oslist::{self, Image, Kind, Os, Source};
 use fb_core::oswrite;
+use fb_core::pihelper::{self, Start};
 use fb_core::runner;
 use gtk::{gio, glib};
 use std::cell::RefCell;
@@ -26,17 +27,53 @@ enum Choice {
     Url(String),
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Status(String),
     Progress(Option<f64>),
     Line(String),
     Done(Result<String, String>),
 }
 
+/// Where the SHA-256 of a file of the person's own stands.
+#[derive(Clone)]
+enum HashState {
+    Running,
+    Done(String),
+    Failed(String),
+}
+
+/// A file of the person's own that was chosen: its check, and its SHA-256 once read.
+#[derive(Clone)]
+struct OwnFile {
+    info: oswrite::OwnImage,
+    hash: HashState,
+}
+
+const MISMATCH: &str = "This file isn't the one with that SHA-256. It may be damaged, or not the system its makers published. Nothing will be written. Download it again, or check the SHA-256.";
+
+/// The hands-off answers, as typed.
+struct Hands {
+    host: String,
+    user: String,
+    pass: String,
+    keys: Vec<String>,
+    disk: Option<autoinstall::DiskMatch>,
+}
+
+/// Where on the Pi a job goes: started now, or kept for the Pi to start.
+struct PiJob {
+    target: String,
+    keep: Option<(Start, u64)>,
+    key: String,
+}
+
 struct St {
     choice: Choice,
     disks: Vec<Disk>,
     busy: bool,
+    /// Set for a chosen file of the person's own; `own_gen` lets a late hash result be ignored.
+    own: Option<OwnFile>,
+    own_gen: u32,
 }
 
 pub struct OsPage {
@@ -46,6 +83,11 @@ pub struct OsPage {
     clear_os: RefCell<Option<Box<dyn Fn()>>>,
     url: gtk::Entry,
     url_sha: gtk::Entry,
+    // a file of the person's own
+    own_box: gtk::Box,
+    own_sha: gtk::Entry,
+    own_bar: gtk::ProgressBar,
+    own_note: gtk::Label,
     // hands-off
     hands_group: adw::PreferencesGroup,
     hands_on: adw::SwitchRow,
@@ -55,6 +97,13 @@ pub struct OsPage {
     pass2: adw::PasswordEntryRow,
     keys: gtk::TextView,
     erase: adw::EntryRow,
+    disk_model: adw::EntryRow,
+    disk_gb: adw::EntryRow,
+    // a job the Pi keeps and runs on its own
+    pi_keep: gtk::CheckButton,
+    pi_unlock: gtk::DropDown,
+    pi_expiry: gtk::DropDown,
+    boot_brand: gtk::DropDown,
     // where
     to_pi: gtk::CheckButton,
     drive: gtk::DropDown,
@@ -112,7 +161,17 @@ impl OsPage {
         other.append(&file_btn);
         other.append(&url);
         other.append(&url_sha);
-        let sec1 = section("1. What to install", &[os_list.clone().upcast(), other.upcast(), chosen.clone().upcast()]);
+        // A file of the person's own: its SHA-256 is optional, but without one the file can't be checked.
+        let own_sha = gtk::Entry::builder().placeholder_text("Paste the 64-letter SHA-256 here").hexpand(true).build();
+        let own_bar = gtk::ProgressBar::builder().show_text(true).visible(false).build();
+        let own_note = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let own_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        own_box.set_visible(false);
+        own_box.append(&gtk::Label::builder().label("SHA-256 from the publisher (recommended)").xalign(0.0).css_classes(["dim-label"]).build());
+        own_box.append(&own_sha);
+        own_box.append(&own_bar);
+        own_box.append(&own_note);
+        let sec1 = section("1. What to install", &[os_list.clone().upcast(), other.upcast(), chosen.clone().upcast(), own_box.clone().upcast()]);
         col.append(&sec1);
 
         // 2. Hands-off
@@ -125,6 +184,8 @@ impl OsPage {
         let keys = gtk::TextView::builder().monospace(true).wrap_mode(gtk::WrapMode::Char).height_request(54).top_margin(6).left_margin(6).build();
         let use_key = gtk::Button::builder().label("Use this computer's SSH key").css_classes(["flat"]).halign(gtk::Align::Start).build();
         let erase = adw::EntryRow::builder().title(format!("Type {} to agree the other computer's disk is wiped", autoinstall::CONFIRM)).build();
+        let disk_model = adw::EntryRow::builder().title("Only this disk: part of its model name (optional)").build();
+        let disk_gb = adw::EntryRow::builder().title("Only this disk: its size in GB, such as 500 (optional)").build();
         hands_group.add(&hands_on);
         for r in [host.clone().upcast::<gtk::Widget>(), user.clone().upcast(), pass1.clone().upcast(), pass2.clone().upcast()] {
             hands_group.add(&r);
@@ -137,6 +198,8 @@ impl OsPage {
         keybox.append(&kf);
         keybox.append(&use_key);
         hands_group.add(&keybox);
+        hands_group.add(&disk_model);
+        hands_group.add(&disk_gb);
         hands_group.add(&erase);
         hands_group.set_visible(false);
         col.append(&hands_group);
@@ -159,8 +222,25 @@ impl OsPage {
         let pi_images = gtk::DropDown::from_strings(&[]);
         let pi_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         pi_box.append(&pi_row);
-        pi_box.append(&gtk::Label::builder().label("Pi Zero 2 W: use its USB port marked \u{201c}USB\u{201d} (not PWR) to the other computer. Pi 4 / Pi 5: its USB-C port, on a powered USB-C port of the other computer.").xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
+        pi_box.append(&gtk::Label::builder().label("New helper? Make its SD card on the Pi helper page. Pi Zero and Zero 2 W: use the USB port marked \u{201c}USB\u{201d} (not PWR) to the other computer. Pi 4 / Pi 5: the USB-C port. CM4: the IO board's micro-USB port. A Pi 3 or 3B+ can't do this.").xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
         pi_box.append(&pi_status);
+        let pi_now = gtk::CheckButton::with_label("Start it from here: the Pi does nothing until you press the button below");
+        let pi_keep = gtk::CheckButton::with_label("Load it onto a \u{201c}carries everything\u{201d} helper, to run on its own after a deliberate start");
+        pi_keep.set_group(Some(&pi_now));
+        pi_now.set_active(true);
+        let pi_unlock = gtk::DropDown::from_strings(&["Start with the button (hold 3 seconds)", "Start by typing a code on a keyboard in the Pi (Pi 4 / Pi 5)"]);
+        let pi_expiry = gtk::DropDown::from_strings(&pihelper::EXPIRY.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        pi_expiry.set_selected(1);
+        let cancel_job = gtk::Button::with_label("Throw away the job on the Pi");
+        let job_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        job_row.append(&pi_unlock);
+        job_row.append(&gtk::Label::new(Some("Usable for:")));
+        job_row.append(&pi_expiry);
+        job_row.append(&cancel_job);
+        job_row.set_visible(false);
+        pi_box.append(&pi_now);
+        pi_box.append(&pi_keep);
+        pi_box.append(&job_row);
         pi_box.set_visible(false);
         let sec3 = section("3. Where it goes", &[to_usb.clone().upcast(), drive.clone().upcast(), to_pi.clone().upcast(), pi_box.clone().upcast()]);
         col.append(&sec3);
@@ -227,11 +307,15 @@ impl OsPage {
         let widget = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build().upcast();
         let page = Rc::new(OsPage {
             widget,
-            st: RefCell::new(St { choice: Choice::None, disks: Vec::new(), busy: false }),
+            st: RefCell::new(St { choice: Choice::None, disks: Vec::new(), busy: false, own: None, own_gen: 0 }),
             chosen,
             clear_os: RefCell::new(None),
             url,
             url_sha,
+            own_box,
+            own_sha,
+            own_bar,
+            own_note,
             hands_group,
             hands_on,
             host,
@@ -240,6 +324,12 @@ impl OsPage {
             pass2,
             keys,
             erase,
+            disk_model,
+            disk_gb,
+            pi_keep,
+            pi_unlock,
+            pi_expiry,
+            boot_brand: brand.clone(),
             to_pi,
             drive,
             pi_addr,
@@ -314,11 +404,11 @@ impl OsPage {
             let p = page.clone();
             move || p.refresh()
         };
-        for w in [page.url_sha.clone(), page.pi_addr.clone()] {
+        for w in [page.url_sha.clone(), page.own_sha.clone(), page.pi_addr.clone()] {
             let r = refresh.clone();
             w.connect_changed(move |_| r());
         }
-        for w in [page.host.clone(), page.user.clone(), page.erase.clone()] {
+        for w in [page.host.clone(), page.user.clone(), page.erase.clone(), page.disk_model.clone(), page.disk_gb.clone()] {
             let r = refresh.clone();
             w.connect_changed(move |_| r());
         }
@@ -332,7 +422,7 @@ impl OsPage {
         }
         {
             let p = page.clone();
-            let fields: Vec<gtk::Widget> = vec![page.host.clone().upcast(), page.user.clone().upcast(), page.pass1.clone().upcast(), page.pass2.clone().upcast(), keybox.clone().upcast(), page.erase.clone().upcast()];
+            let fields: Vec<gtk::Widget> = vec![page.host.clone().upcast(), page.user.clone().upcast(), page.pass1.clone().upcast(), page.pass2.clone().upcast(), keybox.clone().upcast(), page.disk_model.clone().upcast(), page.disk_gb.clone().upcast(), page.erase.clone().upcast()];
             for f in &fields {
                 f.set_visible(false);
             }
@@ -342,6 +432,17 @@ impl OsPage {
                 }
                 p.refresh();
             });
+        }
+        {
+            let (r, row) = (refresh.clone(), job_row.clone());
+            page.pi_keep.connect_toggled(move |b| {
+                row.set_visible(b.is_active());
+                r();
+            });
+        }
+        {
+            let p = page.clone();
+            cancel_job.connect_clicked(move |_| p.pi_cmd(vec!["job-cancel".into()], "The job on the Pi is gone."));
         }
         {
             let r = refresh.clone();
@@ -444,6 +545,14 @@ impl OsPage {
         page
     }
 
+    /// Points the page at a helper that was just set up.
+    pub fn use_helper(self: &Rc<Self>, address: &str, carries: bool) {
+        self.pi_addr.set_text(address);
+        self.to_pi.set_active(true);
+        self.pi_keep.set_active(carries);
+        self.check_pi();
+    }
+
     fn clear_choice(&self) {
         if let Some(f) = self.clear_os.borrow().as_ref() {
             f();
@@ -451,14 +560,32 @@ impl OsPage {
     }
 
     fn choose(self: &Rc<Self>, c: Choice) {
-        let text = match &c {
-            Choice::Catalog(o) => match o.source {
+        // A file of the person's own is checked first; one that isn't a system image is refused, with the reason.
+        let own = match &c {
+            Choice::File(p) => match oswrite::check_own_file(p) {
+                Ok(info) => Some(info),
+                Err(e) => {
+                    self.chosen.set_text(&e);
+                    let mut st = self.st.borrow_mut();
+                    st.choice = Choice::None;
+                    st.own = None;
+                    st.own_gen += 1;
+                    drop(st);
+                    self.own_box.set_visible(false);
+                    self.refresh();
+                    return;
+                }
+            },
+            _ => None,
+        };
+        let text = match (&c, &own) {
+            (Choice::Catalog(o), _) => match o.source {
                 Source::Page { url } => format!("{}: its site lists the newest file. Download it there, then press \u{201c}Use a file on this computer\u{201d}.", o.name).replace("there", &format!("there ({url})")),
                 _ => format!("Chosen: {}. The newest version is found when you press the button.", o.name),
             },
-            Choice::File(p) => format!("Chosen: {}", p.display()),
-            Choice::Url(u) => format!("Chosen: {u}"),
-            Choice::None => String::new(),
+            (Choice::File(p), Some(info)) => format!("Chosen file: {} ({})", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), oswrite::human_size(info.bytes)),
+            (Choice::Url(u), _) => format!("Chosen: {u}"),
+            _ => String::new(),
         };
         if let Choice::Catalog(o) = &c {
             if let Source::Page { url } = o.source {
@@ -471,8 +598,107 @@ impl OsPage {
         if !hands {
             self.hands_on.set_active(false);
         }
-        self.st.borrow_mut().choice = c;
+        let file = match (&c, own) {
+            (Choice::File(p), Some(info)) => Some((p.clone(), info)),
+            _ => None,
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            st.choice = c;
+            st.own = None;
+            st.own_gen += 1;
+        }
+        self.own_box.set_visible(file.is_some());
         self.refresh();
+        if let Some((path, info)) = file {
+            self.start_hash(path, info);
+        }
+    }
+
+    /// Reads a chosen file once in the background, to get its SHA-256 and show progress.
+    fn start_hash(self: &Rc<Self>, path: PathBuf, info: oswrite::OwnImage) {
+        let gen = {
+            let mut st = self.st.borrow_mut();
+            st.own_gen += 1;
+            st.own = Some(OwnFile { info: info.clone(), hash: HashState::Running });
+            st.own_gen
+        };
+        self.own_bar.set_fraction(0.0);
+        self.own_bar.set_text(Some("Checking the file\u{2026}"));
+        self.own_bar.set_visible(true);
+        let total = info.bytes.max(1) as f64;
+        let (tx, rx) = mpsc::channel::<Msg>();
+        std::thread::spawn(move || {
+            let r = oswrite::sha256_with_progress(&path, |n| {
+                let _ = tx.send(Msg::Progress(Some(n as f64 / total)));
+            })
+            .map_err(|e| format!("Couldn't read the file: {e}"));
+            let _ = tx.send(Msg::Done(r));
+        });
+        let p = self.clone();
+        glib::timeout_add_local(Duration::from_millis(120), move || loop {
+            match rx.try_recv() {
+                Ok(Msg::Progress(Some(f))) => {
+                    if p.st.borrow().own_gen == gen {
+                        p.own_bar.set_fraction(f.clamp(0.0, 1.0));
+                        p.own_bar.set_text(Some(&format!("Checking the file: {:.0}%", f * 100.0)));
+                    }
+                }
+                Ok(Msg::Done(r)) => {
+                    if p.st.borrow().own_gen == gen {
+                        let hash = match r {
+                            Ok(h) => HashState::Done(h),
+                            Err(e) => HashState::Failed(e),
+                        };
+                        if let Some(o) = p.st.borrow_mut().own.as_mut() {
+                            o.hash = hash;
+                        }
+                        p.own_bar.set_visible(false);
+                        p.refresh();
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(_) => return glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    /// What stops the chosen file of the person's own from being written: still being read, unreadable,
+    /// a SHA-256 typed in that it doesn't match, or a typed SHA-256 that isn't one. `None` when fine
+    /// (or when no such file is chosen).
+    fn own_block(&self) -> Option<String> {
+        let st = self.st.borrow();
+        let o = st.own.as_ref()?;
+        let h = match &o.hash {
+            HashState::Running => return Some("Still checking the file. Wait for the bar to finish.".into()),
+            HashState::Failed(e) => return Some(e.clone()),
+            HashState::Done(h) => h,
+        };
+        let typed = self.own_sha.text().trim().to_lowercase();
+        if typed.is_empty() {
+            return None;
+        }
+        if !is_sha(&typed) {
+            return Some("The SHA-256 should be 64 letters and digits.".into());
+        }
+        (&typed != h).then(|| MISMATCH.to_string())
+    }
+
+    /// The line under the file's SHA-256 box: the problem that blocks it, or the warning when nothing was typed.
+    fn own_note_text(&self) -> String {
+        if self.st.borrow().own.is_none() {
+            return String::new();
+        }
+        if let Some(problem) = self.own_block() {
+            return problem;
+        }
+        if self.own_sha.text().trim().is_empty() {
+            "This file couldn't be checked: no SHA-256 was typed in. Only use files from the system's official site.".into()
+        } else {
+            "It matches the SHA-256 you typed.".into()
+        }
     }
 
     /// New drive list from the 1-second scan.
@@ -501,6 +727,12 @@ impl OsPage {
         match &st.choice {
             Choice::None => return Some("Pick a system to install.".into()),
             Choice::Catalog(o) if matches!(o.source, Source::Page { .. }) => return Some("Download it from its site, then choose the file.".into()),
+            Choice::File(_) if st.own.is_none() => return Some("Choose the file again.".into()),
+            Choice::File(_) => {
+                if let Some(problem) = self.own_block() {
+                    return Some(problem);
+                }
+            }
             Choice::Url(u) if !u.starts_with("https://") => return Some("Addresses must start with https://".into()),
             Choice::Url(_) if !self.url_sha.text().trim().is_empty() && !is_sha(self.url_sha.text().trim()) => return Some("The SHA-256 should be 64 letters and digits.".into()),
             _ => {}
@@ -522,6 +754,9 @@ impl OsPage {
             if let Err(e) = autoinstall::check_keys(&b.text(&b.start_iter(), &b.end_iter(), false)) {
                 return Some(e);
             }
+            if let Err(e) = autoinstall::DiskMatch::parse(&self.disk_model.text(), &self.disk_gb.text()) {
+                return Some(e);
+            }
             if self.erase.text().trim() != autoinstall::CONFIRM {
                 return Some(format!("Type {} to agree the other computer's disk is wiped.", autoinstall::CONFIRM));
             }
@@ -532,6 +767,10 @@ impl OsPage {
             }
         } else if st.disks.is_empty() {
             return Some("Plug in a USB stick or SD card. Everything on it will be replaced.".into());
+        } else if let (Choice::File(_), Some(o), Some(d)) = (&st.choice, &st.own, st.disks.get(self.drive.selected() as usize)) {
+            if let Err(e) = oswrite::fits(o.info.bytes, d.bytes) {
+                return Some(e);
+            }
         }
         None
     }
@@ -539,19 +778,36 @@ impl OsPage {
     fn refresh(&self) {
         let b = self.blocker();
         self.go.set_sensitive(b.is_none());
-        self.hint.set_text(&b.unwrap_or_else(|| if self.to_pi.is_active() { "Ready. It's sent to the Pi, which shows it to the other computer as a USB drive.".into() } else { "Ready. Everything on the chosen drive will be replaced.".into() }));
+        self.go.set_label(match (self.to_pi.is_active(), self.pi_keep.is_active()) {
+            (false, _) => "Download and write",
+            (true, false) => "Send to the Pi and start the install",
+            (true, true) => "Download and load onto the Pi",
+        });
+        self.hint.set_text(&b.unwrap_or_else(|| if self.to_pi.is_active() && self.pi_keep.is_active() { "Ready. The Pi keeps it and does nothing until you start it there.".into() } else if self.to_pi.is_active() { "Ready. It's sent to the Pi, which shows it to the other computer as a USB drive and presses its boot-menu key.".into() } else { "Ready. Everything on the chosen drive will be replaced.".into() }));
+        self.own_note.set_text(&self.own_note_text());
     }
 
     fn confirm(self: &Rc<Self>, anchor: &gtk::Button) {
         let (target, body) = if self.to_pi.is_active() {
-            (format!("the Pi helper at {}", self.pi_addr.text().trim()), "It will be copied to the Pi and checked there.".to_string())
+            let what = if self.pi_keep.is_active() {
+                "It will be copied to the Pi and checked there. The Pi keeps it until you start it on the Pi, it expires, or you throw it away."
+            } else {
+                "It will be copied to the Pi (unless it's there already) and checked, then the Pi starts the install. Turn on or restart the other computer when told."
+            };
+            let wipes = if self.hands_on.is_active() { "\n\nThis is a hands-off install: it erases a disk of the computer the Pi is plugged into." } else { "" };
+            (format!("the Pi helper at {}", self.pi_addr.text().trim()), format!("{what}{wipes}"))
         } else {
             let st = self.st.borrow();
             let Some(d) = st.disks.get(self.drive.selected() as usize) else { return };
             (format!("{} ({}, {})", d.model, d.size_text(), d.path()), "Everything on this drive will be replaced. Your system will ask for your password to write it.".to_string())
         };
-        let dialog = adw::AlertDialog::new(Some("Write it now?"), Some(&format!("To: {target}\n\n{body}")));
-        dialog.add_responses(&[("cancel", "Cancel"), ("go", "Write")]);
+        let mut body = body;
+        if matches!(self.st.borrow().choice, Choice::File(_)) && self.own_sha.text().trim().is_empty() {
+            body.push_str("\n\nThis file couldn't be checked against a SHA-256. Only write it if it came from the system's official site.");
+        }
+        let to_pi = self.to_pi.is_active();
+        let dialog = adw::AlertDialog::new(Some(if to_pi { "Go ahead?" } else { "Write it now?" }), Some(&format!("To: {target}\n\n{body}")));
+        dialog.add_responses(&[("cancel", "Cancel"), ("go", if to_pi { "Go" } else { "Write" })]);
         dialog.set_response_appearance("go", if self.to_pi.is_active() { adw::ResponseAppearance::Suggested } else { adw::ResponseAppearance::Destructive });
         dialog.set_close_response("cancel");
         let p = self.clone();
@@ -566,11 +822,33 @@ impl OsPage {
     fn run(self: &Rc<Self>) {
         let choice = self.st.borrow().choice.clone();
         let disk = if self.to_pi.is_active() { None } else { self.st.borrow().disks.get(self.drive.selected() as usize).cloned() };
-        let pi = self.to_pi.is_active().then(|| self.pi_addr.text().trim().to_string());
+        let pi = if self.to_pi.is_active() {
+            let keep = if self.pi_keep.is_active() {
+                let start = if self.pi_unlock.selected() == 1 { Start::new_code() } else { Ok(Start::Button) };
+                match start {
+                    Ok(s) => Some((s, pihelper::EXPIRY[(self.pi_expiry.selected() as usize).min(pihelper::EXPIRY.len() - 1)].1)),
+                    Err(e) => return self.status.set_text(&e),
+                }
+            } else {
+                None
+            };
+            // The boot-menu key for the chosen maker; F12 where there is none to press.
+            let key = oswrite::BOOT_KEYS.get(self.boot_brand.selected() as usize).and_then(|b| b.2).unwrap_or("F12").to_string();
+            Some(PiJob { target: self.pi_addr.text().trim().to_string(), keep, key })
+        } else {
+            None
+        };
         let url_sha = self.url_sha.text().trim().to_lowercase();
+        let own = self.st.borrow().own.clone();
         let hands = if self.hands_on.is_active() {
             let b = self.keys.buffer();
-            Some((self.host.text().trim().to_string(), self.user.text().trim().to_string(), self.pass1.text().to_string(), autoinstall::check_keys(&b.text(&b.start_iter(), &b.end_iter(), false)).unwrap_or_default()))
+            Some(Hands {
+                host: self.host.text().trim().to_string(),
+                user: self.user.text().trim().to_string(),
+                pass: self.pass1.text().to_string(),
+                keys: autoinstall::check_keys(&b.text(&b.start_iter(), &b.end_iter(), false)).unwrap_or_default(),
+                disk: autoinstall::DiskMatch::parse(&self.disk_model.text(), &self.disk_gb.text()).ok().flatten(),
+            })
         } else {
             None
         };
@@ -583,7 +861,7 @@ impl OsPage {
         self.bar.set_visible(true);
         let (tx, rx) = mpsc::channel::<Msg>();
         std::thread::spawn(move || {
-            let r = job(&tx, choice, disk, pi, &url_sha, hands);
+            let r = job(&tx, choice, disk, pi, &url_sha, hands, own);
             let _ = tx.send(Msg::Done(r));
         });
         let p = self.clone();
@@ -608,7 +886,7 @@ impl OsPage {
                     p.bar.set_visible(false);
                     match r {
                         Ok(next) => {
-                            p.status.set_markup("<b>Done, written and checked.</b>");
+                            p.status.set_markup("<b>Done and checked.</b>");
                             p.after.set_markup(&next);
                             p.after.set_visible(true);
                             if p.to_pi.is_active() {
@@ -660,13 +938,23 @@ impl OsPage {
                         if let Some(i) = s.images.iter().position(|n| *n == s.drive) {
                             p.pi_images.set_selected(u32::try_from(i).unwrap_or(0));
                         }
-                        p.pi_status.set_text(&if !s.gadget {
+                        // A "controlled" helper keeps no jobs.
+                        p.pi_keep.set_sensitive(s.kind == "carries");
+                        if s.kind != "carries" {
+                            p.pi_keep.set_active(false);
+                            if let Some(first) = p.pi_keep.prev_sibling().and_downcast::<gtk::CheckButton>() {
+                                first.set_active(true);
+                            }
+                        }
+                        let job = if s.job.is_empty() { String::new() } else { format!("\n{}", s.job) };
+                        let text = if !s.gadget {
                             "The Pi is set up but its USB gadget mode isn't on yet: restart the Pi.".to_string()
                         } else if s.connected {
                             format!("Connected to the other computer.{}", if s.drive.is_empty() { String::new() } else { format!(" Showing {} as a USB drive.", s.drive) })
                         } else {
                             "Ready, but not plugged into the other computer (or it's off). Use the Pi's USB data port.".to_string()
-                        });
+                        };
+                        p.pi_status.set_text(&format!("{text}{job}"));
                     }
                     None => p.pi_status.set_text("The Pi answered something Mix Flasher didn't understand."),
                 }
@@ -737,7 +1025,7 @@ fn section(title: &str, children: &[gtk::Widget]) -> gtk::Box {
 }
 
 /// Downloads `url` to `to` with curl, reporting progress, then checks the SHA-256.
-fn download(tx: &mpsc::Sender<Msg>, url: &str, sha: Option<&str>, to: &Path) -> Result<(), String> {
+pub(crate) fn download(tx: &mpsc::Sender<Msg>, url: &str, sha: Option<&str>, to: &Path) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("Only https downloads are allowed.".into());
     }
@@ -793,7 +1081,7 @@ fn download(tx: &mpsc::Sender<Msg>, url: &str, sha: Option<&str>, to: &Path) -> 
 }
 
 /// The whole job, in the background.
-fn job(tx: &mpsc::Sender<Msg>, choice: Choice, disk: Option<Disk>, pi: Option<String>, url_sha: &str, hands: Option<(String, String, String, Vec<String>)>) -> Result<String, String> {
+fn job(tx: &mpsc::Sender<Msg>, choice: Choice, disk: Option<Disk>, pi: Option<PiJob>, url_sha: &str, hands: Option<Hands>, own: Option<OwnFile>) -> Result<String, String> {
     let dirs = Dirs::standard();
     let os_dir = dirs.cache.join("systems");
     let say = |s: &str| {
@@ -826,15 +1114,20 @@ fn job(tx: &mpsc::Sender<Msg>, choice: Choice, disk: Option<Disk>, pi: Option<St
             (to, s)
         }
         Choice::File(p) => {
-            say("Reading the file\u{2026}");
-            let _ = tx.send(Msg::Progress(None));
-            (p.clone(), sha256_file(p).map_err(|e| format!("Couldn't read the file: {e}"))?)
+            // The SHA-256 was read when the file was chosen; the file must still be the same one.
+            let Some(o) = own else { return Err("Choose the file again. Nothing was written.".into()) };
+            let HashState::Done(h) = o.hash else { return Err("The file is still being checked. Nothing was written.".into()) };
+            let now = oswrite::check_own_file(p)?;
+            if now.bytes != o.info.bytes || now.modified != o.info.modified {
+                return Err("The file changed since you chose it. Choose it again. Nothing was written.".into());
+            }
+            (p.clone(), h)
         }
         Choice::None => return Err("Pick a system first.".into()),
     };
 
     // 2. Hands-off settings.
-    if let Some((host, user, pass, keys)) = hands {
+    if let Some(Hands { host, user, pass, keys, disk }) = hands {
         say("Adding your settings for a hands-off install\u{2026}");
         let _ = tx.send(Msg::Progress(None));
         let hash = autoinstall::hash_password(&pass)?;
@@ -843,7 +1136,7 @@ fn job(tx: &mpsc::Sender<Msg>, choice: Choice, disk: Option<Disk>, pi: Option<St
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         let yaml = work.join("autoinstall.yaml");
         let grub = work.join("grub.cfg");
-        let settings = autoinstall::Settings { hostname: host.clone(), username: user.clone(), real_name: user.clone(), password_hash: hash, ssh_password: keys.is_empty(), ssh_keys: keys };
+        let settings = autoinstall::Settings { hostname: host.clone(), username: user.clone(), real_name: user.clone(), password_hash: hash, ssh_password: keys.is_empty(), ssh_keys: keys, disk };
         {
             use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -880,25 +1173,29 @@ fn job(tx: &mpsc::Sender<Msg>, choice: Choice, disk: Option<Disk>, pi: Option<St
     let name = image.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     // 3a. The Pi helper.
-    if let Some(t) = pi {
-        say("Sending it to the Pi\u{2026}");
-        let sent_name = helper::send_image(&t, &image, &sha, |n| {
-            let _ = tx.send(Msg::Progress(Some(n as f64 / bytes.max(1) as f64)));
-        })?;
-        say("Checked on the Pi. Plugging it in as a USB drive\u{2026}");
-        helper::run(&t, &["attach", &sent_name])?;
-        return Ok(format!(
-            "<b>Next:</b> plug the Pi's USB data port into the other computer, then use <b>Control the other computer</b> below: pick its maker, press <b>Keep pressing it</b>, and turn the other computer on. Choose the USB drive in its boot menu.{}",
-            hands_note(&image)
-        ));
+    if let Some(PiJob { target, keep, key }) = pi {
+        return to_helper(tx, &target, keep, &key, &image, &name, &sha, bytes);
     }
 
     // 3b. A USB stick.
     let disk = disk.ok_or("Choose a drive.")?;
-    oswrite::recheck(&disk, &disks::scan(), bytes)?;
+    write_to_drive(tx, &image, &name, &disk, &sha, bytes)?;
+    Ok(format!(
+        "<b>Next:</b> unplug the drive and plug it into the other computer. Turn it on and press its boot-menu key (Dell F12, HP F9, Lenovo F12, ASUS Esc or F8, MSI F11, Acer F12), then pick the USB drive.{}",
+        hands_note(&image)
+    ))
+}
+
+/// The chosen drive, checked again, written, and read back. Shared with the Pi helper's SD card.
+pub(crate) fn write_to_drive(tx: &mpsc::Sender<Msg>, image: &Path, name: &str, disk: &Disk, sha: &str, bytes: u64) -> Result<(), String> {
+    let say = |s: &str| {
+        let _ = tx.send(Msg::Status(s.to_string()));
+        let _ = tx.send(Msg::Line(s.to_string()));
+    };
+    oswrite::recheck(disk, &disks::scan(), bytes)?;
     say(&format!("Writing {name} to {} ({}). Your system asks for your password\u{2026}", disk.model, disk.path()));
     let _ = tx.send(Msg::Progress(Some(0.0)));
-    let a = oswrite::write_argv(&image, &disk, bytes);
+    let a = oswrite::write_argv(image, disk, bytes);
     let (code, out) = runner::exec_streaming(&a[0], &a[1..], None, |l| {
         if let Some(n) = oswrite::progress(l) {
             let _ = tx.send(Msg::Progress(Some(n as f64 / bytes.max(1) as f64)));
@@ -921,14 +1218,54 @@ fn job(tx: &mpsc::Sender<Msg>, choice: Choice, disk: Option<Disk>, pi: Option<St
         return Err(format!("Writing failed: {}", out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("")));
     }
     match oswrite::read_back(&out) {
-        Some(h) if h == sha => {}
-        Some(_) => return Err("What's on the drive doesn't match the image. The drive may be failing; try another one.".into()),
-        None => return Err("Couldn't read the drive back to check it.".into()),
+        Some(h) if h == sha => Ok(()),
+        Some(_) => Err("What's on the drive doesn't match the image. The drive may be failing; try another one.".into()),
+        None => Err("Couldn't read the drive back to check it.".into()),
     }
-    Ok(format!(
-        "<b>Next:</b> unplug the drive and plug it into the other computer. Turn it on and press its boot-menu key (Dell F12, HP F9, Lenovo F12, ASUS Esc or F8, MSI F11, Acer F12), then pick the USB drive.{}",
-        hands_note(&image)
-    ))
+}
+
+/// Sends the image to the Pi if it isn't there, then either starts the install or leaves it
+/// there as a job the Pi starts on its own.
+#[allow(clippy::too_many_arguments)]
+fn to_helper(tx: &mpsc::Sender<Msg>, target: &str, keep: Option<(Start, u64)>, key: &str, image: &Path, name: &str, sha: &str, bytes: u64) -> Result<String, String> {
+    let say = |s: &str| {
+        let _ = tx.send(Msg::Status(s.to_string()));
+        let _ = tx.send(Msg::Line(s.to_string()));
+    };
+    let mut sent_name = helper::image_name(name);
+    say("Checking whether the Pi already has it\u{2026}");
+    let _ = tx.send(Msg::Progress(None));
+    if !helper::has_image(target, &sent_name, sha) {
+        say("Sending it to the Pi\u{2026}");
+        sent_name = helper::send_image(target, image, sha, |n| {
+            let _ = tx.send(Msg::Progress(Some(n as f64 / bytes.max(1) as f64)));
+        })?;
+    }
+    if let Some((start, lasts)) = keep {
+        say("Saving the job on the Pi (it checks the image once more)\u{2026}");
+        let _ = tx.send(Msg::Progress(None));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        helper::run(target, &["job-load", &pihelper::job_json(&sent_name, sha, now, lasts, &start, key)])?;
+        let (signal, ground, _) = pihelper::BUTTON_PINS;
+        let how = match &start {
+            Start::Button => format!("hold the button (wired to pins {signal} and {ground}, see the Pi helper page) for 3 seconds"),
+            Start::Code { code, .. } => format!("plug a keyboard into the Pi, type <b><big>{code}</big></b> and press Enter. Write the code down now: it isn't shown again"),
+        };
+        return Ok(format!(
+            "<b>Loaded.</b> Plug the Pi's USB data port into the other computer and wait for its light to give two short blinks, again and again (armed; this can take a few minutes). Then {how}. As soon as the light blinks fast, restart the other computer: the Pi presses {key} for 2 minutes. If a boot menu appears, choose the USB drive with that computer's keyboard. The job works once.{}",
+            hands_note(image)
+        ));
+    }
+    say("Plugging it in as a USB drive\u{2026}");
+    helper::run(target, &["attach", &sent_name])?;
+    say(&format!("Turn on or restart the other computer now. The Pi is pressing {key} for 20 seconds\u{2026}"));
+    let _ = tx.send(Msg::Progress(None));
+    let pressed = helper::run(target, &["key", key, "130"]);
+    let next = match pressed {
+        Ok(_) => format!("The Pi pressed {key}. If a boot menu is showing, choose the USB drive with the arrow keys and Enter below. Missed it? Press <b>Keep pressing it</b> below and restart the computer."),
+        Err(_) => "The drive is plugged in, but the Pi couldn't press keys (is its USB cable in the other computer?). Plug it in, then use <b>Keep pressing it</b> below.".to_string(),
+    };
+    Ok(format!("<b>Started.</b> {next}{}", hands_note(image)))
 }
 
 fn hands_note(image: &Path) -> String {

@@ -2,7 +2,7 @@
 //! window and the Raspberry Pi's small screen show exactly the same picture from the same code.
 
 use crate::locate::DeviceKind;
-use crate::room::{self, camera, clip_near, Camera, Room, View, V3};
+use crate::room::{self, camera, clip_near, Camera, Door, Room, View, V3};
 
 /// An RGBA picture, 0xAARRGGBB per pixel.
 pub struct Canvas {
@@ -152,6 +152,10 @@ pub struct Live {
     pub detail: crate::tomography::Detail,
     /// Which person is you: the others are labelled with how far away they are, in feet.
     pub me: Option<u32>,
+    /// Outdoors: where people repeatedly stop.
+    pub places: Vec<crate::learn::Place>,
+    /// Outdoors: ground people have walked over (x, z, 0..1 how much).
+    pub worn: Vec<(f32, f32, f32)>,
 }
 
 /// One person on screen.
@@ -186,7 +190,11 @@ const SKY_IN_LOW: Rgb = [0.06, 0.06, 0.14];
 const SKY_OUT: Rgb = [0.03, 0.05, 0.10];
 const SKY_OUT_LOW: Rgb = [0.07, 0.11, 0.18];
 const FLOOR_IN: Rgb = [0.045, 0.045, 0.095];
-const FLOOR_OUT: Rgb = [0.04, 0.09, 0.06];
+const FLOOR_OUT: Rgb = [0.09, 0.19, 0.08];
+/// Patches of the outdoor ground: thicker grass, thinner grass and bare earth.
+const GROUND_PATCHES: [Rgb; 3] = [[0.12, 0.25, 0.10], [0.07, 0.15, 0.07], [0.24, 0.18, 0.10]];
+const WORN: Rgb = [0.34, 0.26, 0.15];
+const PLACE: Rgb = [0.85, 0.68, 0.40];
 const GRID: Rgb = [0.14, 0.14, 0.32];
 const GRID_CENTRE: Rgb = [0.15, 0.25, 0.75];
 const WALL: Rgb = [0.07, 0.13, 0.30];
@@ -307,41 +315,155 @@ fn pixels(cam: &Camera, at: V3, metres: f32) -> f32 {
     }
 }
 
-/// Draws the whole view: room, people, devices, sensor nodes.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-pub fn draw(cv: &mut Canvas, room: &Room, view: View, live: &Live, t: f32) {
-    let cam = camera(room, view, cv.w as f32, cv.h as f32);
-    let plan = matches!(view, View::Plan);
-    let (sky, sky_low) = if plan { (PLAN_BG, PLAN_BG) } else if room.outdoor { (SKY_OUT, SKY_OUT_LOW) } else { (SKY_IN, SKY_IN_LOW) };
-    cv.gradient(sky, sky_low);
-    let fog_colour = mix(sky, sky_low, 0.5);
-    // Distance fog in 3D, as RuView's scene has: far things fade into the night.
-    let fog = |c: Rgb, depth: f32| if cam.focal.is_some() { mix(c, fog_colour, 1.0 - (-(depth * 0.03).powi(2)).exp()) } else { c };
-    let below = cam.eye.y < 0.0;
+/// One space of the picture: its plan and what's live in it, placed `at` (x, z) metres.
+pub struct Scene<'a> {
+    pub room: &'a Room,
+    pub live: &'a Live,
+    pub at: (f32, f32),
+    pub doors: &'a [Door],
+    /// Written over the space when several are drawn.
+    pub name: Option<&'a str>,
+}
 
-    // 1. The floor, then everything that lies on it.
-    let faces = room::faces(room);
+/// Draws the whole view: room, people, devices, sensor nodes.
+pub fn draw(cv: &mut Canvas, room: &Room, view: View, live: &Live, t: f32) {
+    draw_spaces(cv, room, view, &[Scene { room, live, at: (0.0, 0.0), doors: &[], name: None }], t);
+}
+
+/// Draws one or more spaces side by side. `frame` is what the camera looks at: the space itself,
+/// or a box round all of them.
+#[allow(clippy::cast_precision_loss)]
+pub fn draw_spaces(cv: &mut Canvas, frame: &Room, view: View, scenes: &[Scene], t: f32) {
+    let base = camera(frame, view, cv.w as f32, cv.h as f32);
+    let plan = matches!(view, View::Plan);
+    let (sky, sky_low) = if plan { (PLAN_BG, PLAN_BG) } else if frame.outdoor { (SKY_OUT, SKY_OUT_LOW) } else { (SKY_IN, SKY_IN_LOW) };
+    cv.gradient(sky, sky_low);
+    // Moving the camera the other way places each space where it belongs.
+    let shifted = |s: &Scene| {
+        let mut c = base;
+        c.eye = c.eye.minus(V3::new(s.at.0, 0.0, s.at.1));
+        c
+    };
+    // All the floors first, then each space's contents from the farthest to the nearest.
+    for s in scenes {
+        draw_floor(cv, s, &shifted(s), plan);
+    }
+    let mut order: Vec<&Scene> = scenes.iter().collect();
+    // (How far the eye is from the space's floor; the one you're standing in comes last.)
+    let far = |s: &Scene| {
+        let e = shifted(s).eye;
+        (e.x - e.x.clamp(0.0, s.room.width)).hypot(e.z - e.z.clamp(0.0, s.room.depth))
+    };
+    order.sort_by(|a, b| far(b).total_cmp(&far(a)));
+    for s in order {
+        draw_contents(cv, s, &shifted(s), plan, mix(sky, sky_low, 0.5), t);
+    }
+    let size = frame.width.max(frame.depth);
+    let step = grid_step(size);
+    let label = if step < 1.0 { "grid 0.5 m".to_string() } else { format!("grid {step:.0} m") };
+    cv.tag(10.0, cv.h as f32 - 16.0, &label, lighten(GRID, 0.5));
+
+    // Warnings, bottom right, newest at the bottom.
+    for (k, a) in scenes.iter().flat_map(|s| &s.live.alerts).take(4).enumerate() {
+        let w = Canvas::text_width(a, 1) + 10.0;
+        let y = cv.h as f32 - 30.0 - k as f32 * 16.0;
+        let x = cv.w as f32 - w - 6.0;
+        cv.fill_poly(&[(x, y - 3.0), (x + w, y - 3.0), (x + w, y + 11.0), (x, y + 11.0)], ALERT, 0.85);
+        cv.text(x + 5.0, y, a, 1, PAPER);
+    }
+    if let Some(b) = scenes.iter().find_map(|s| s.live.banner.as_ref()) {
+        let w = Canvas::text_width(b, 2) + 12.0;
+        cv.fill_poly(&[(6.0, 6.0), (6.0 + w, 6.0), (6.0 + w, 30.0), (6.0, 30.0)], PLAN_BG, 0.75);
+        cv.text(12.0, 10.0, b, 2, PAPER);
+    }
+}
+
+/// The floor or ground, then everything that lies on it.
+fn draw_floor(cv: &mut Canvas, s: &Scene, cam: &Camera, plan: bool) {
+    let (room, live) = (s.room, s.live);
+    let below = cam.eye.y < 0.0;
+    let (w, d) = (room.width, room.depth);
     let floor_colour = if room.outdoor { FLOOR_OUT } else { FLOOR_IN };
-    if let Some(f) = faces.first() {
-        let c: Vec<V3> = f.pts.iter().map(|p| cam.to_cam(*p)).collect();
-        let c = if cam.focal.is_some() { clip_near(&c) } else { c };
-        if c.len() >= 3 {
-            cv.fill_poly(&c.iter().map(|p| cam.to_screen(*p)).collect::<Vec<_>>(), floor_colour, if below { 0.35 } else { 0.97 });
+    flat_rect(cv, cam, (0.0, 0.0, w, d), 0.0, floor_colour, if below { 0.35 } else { 0.97 });
+    if room.outdoor {
+        draw_ground(cv, room, cam);
+    }
+    draw_grid(cv, room, cam);
+    for (x, z, k) in &live.worn {
+        let h = crate::learn::CELL / 2.0;
+        if (0.0..=w).contains(x) && (0.0..=d).contains(z) {
+            flat_rect(cv, cam, (x - h, z - h, x + h, z + h), 0.008, WORN, 0.25 + 0.55 * k);
         }
     }
-    draw_grid(cv, room, &cam);
-    draw_heat(cv, room, &cam, live);
+    for p in &live.places {
+        ground_ring(cv, cam, p.x, p.z, 0.6, PLACE, 0.18);
+        ring_outline(cv, cam, p.x, p.z, 0.6, PLACE);
+        if let Some((x, y)) = cam.project(V3::new(p.x, 0.0, p.z)) {
+            let text = format!("stops here x{}", p.stops);
+            cv.tag(x - Canvas::text_width(&text, 1) / 2.0, y + if plan { 8.0 } else { 4.0 }, &text, PLACE);
+        }
+    }
+    draw_heat(cv, room, cam, live);
     for (i, p) in live.people.iter().enumerate() {
         let colour = PERSON_COLOURS[i % PERSON_COLOURS.len()];
-        ground_ring(cv, &cam, p.at.x, p.at.z, p.at.radius, colour, if live.detail == crate::tomography::Detail::Steady { 0.12 } else { 0.08 });
-        ring_outline(cv, &cam, p.at.x, p.at.z, p.at.radius, colour);
+        ground_ring(cv, cam, p.at.x, p.at.z, p.at.radius, colour, if live.detail == crate::tomography::Detail::Steady { 0.12 } else { 0.08 });
+        ring_outline(cv, cam, p.at.x, p.at.z, p.at.radius, colour);
     }
     for n in &room.nodes {
         if let Some((_, check)) = live.checks.iter().find(|(id, _)| *id == n.id) {
-            ground_ring(cv, &cam, n.pos.x, n.pos.z, 0.45, check.colour(), 0.35);
-            ring_outline(cv, &cam, n.pos.x, n.pos.z, 0.45, check.colour());
+            ground_ring(cv, cam, n.pos.x, n.pos.z, 0.45, check.colour(), 0.35);
+            ring_outline(cv, cam, n.pos.x, n.pos.z, 0.45, check.colour());
         }
     }
+}
+
+/// A level rectangle (x0, z0, x1, z1) at height `y`.
+fn flat_rect(cv: &mut Canvas, cam: &Camera, r: (f32, f32, f32, f32), y: f32, c: Rgb, a: f32) {
+    let pts = [V3::new(r.0, y, r.1), V3::new(r.2, y, r.1), V3::new(r.2, y, r.3), V3::new(r.0, y, r.3)].map(|p| cam.to_cam(p));
+    let pts = if cam.focal.is_some() { clip_near(&pts) } else { pts.to_vec() };
+    if pts.len() >= 3 {
+        cv.fill_poly(&pts.iter().map(|p| cam.to_screen(*p)).collect::<Vec<_>>(), c, a);
+    }
+}
+
+/// Grass and earth: patches in a fixed, irregular pattern (decoration, not anything sensed).
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn draw_ground(cv: &mut Canvas, room: &Room, cam: &Camera) {
+    let cell = (room.width.max(room.depth) / 24.0).max(0.75);
+    let (cols, rows) = ((room.width / cell).ceil() as u32, (room.depth / cell).ceil() as u32);
+    for r in 0..rows {
+        for c in 0..cols {
+            let mut h = c.wrapping_mul(0x9E37_79B1) ^ r.wrapping_mul(0x85EB_CA6B);
+            h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+            h ^= h >> 13;
+            let Some(colour) = GROUND_PATCHES.get((h % 6) as usize) else { continue };
+            let jitter = |shift: u32| ((h >> shift) & 0xFF) as f32 / 255.0;
+            let x = (c as f32 + jitter(8) * 0.5) * cell;
+            let z = (r as f32 + jitter(16) * 0.5) * cell;
+            let size = cell * (0.4 + jitter(24) * 0.6);
+            if x >= room.width || z >= room.depth {
+                continue;
+            }
+            flat_rect(cv, cam, (x, z, (x + size).min(room.width), (z + size).min(room.depth)), 0.002, *colour, 0.8);
+        }
+    }
+}
+
+/// Furniture and walls, sensors, devices and people.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn draw_contents(cv: &mut Canvas, s: &Scene, cam: &Camera, plan: bool, fog_colour: Rgb, t: f32) {
+    let (room, live) = (s.room, s.live);
+    let cam = *cam;
+    // From above, a tree is its round crown and trunk rather than a box.
+    let faces = if plan {
+        let mut bare = room.clone();
+        bare.items.retain(|i| i.kind != room::Kind::Tree);
+        room::faces_with_doors(&bare, s.doors)
+    } else {
+        room::faces_with_doors(room, s.doors)
+    };
+    // Distance fog in 3D, as RuView's scene has: far things fade into the night.
+    let fog = |c: Rgb, depth: f32| if cam.focal.is_some() { mix(c, fog_colour, 1.0 - (-(depth * 0.03).powi(2)).exp()) } else { c };
 
     // 2. Furniture and walls, far to near.
     let centre = V3::new(room.width / 2.0, room.height / 2.0, room.depth / 2.0);
@@ -363,7 +485,7 @@ pub fn draw(cv: &mut Canvas, room: &Room, view: View, live: &Live, t: f32) {
             let facing = mid.minus(centre).dot(cam.eye.minus(centre)) > 0.0;
             polys.push((depth, screen, WALL, if facing { 0.05 } else { 0.14 }, None));
         } else {
-            let col = fog(mix(f.colour, TINT, 0.35), depth);
+            let col = fog(mix(f.colour, TINT, if room.outdoor { 0.1 } else { 0.35 }), depth);
             polys.push((depth, screen, col, 0.93, Some(lighten(col, 0.35))));
         }
     }
@@ -376,15 +498,28 @@ pub fn draw(cv: &mut Canvas, room: &Room, view: View, live: &Live, t: f32) {
             }
         }
     }
-    // Glowing room edges (floor outline in the plan).
+    // Glowing room edges (floor outline in the plan), broken at doorways.
     if !room.outdoor {
         let (w, d, h) = (room.width, room.depth, if plan { 0.0 } else { room.height });
         let v = V3::new;
-        let mut edges = vec![(v(0.0, 0.0, 0.0), v(w, 0.0, 0.0)), (v(w, 0.0, 0.0), v(w, 0.0, d)), (v(w, 0.0, d), v(0.0, 0.0, d)), (v(0.0, 0.0, d), v(0.0, 0.0, 0.0))];
-        if !plan {
-            for (x, z) in [(0.0, 0.0), (w, 0.0), (w, d), (0.0, d)] {
-                edges.push((v(x, 0.0, z), v(x, h, z)));
+        let mut edges = Vec::new();
+        for side in 0..4u8 {
+            for (p, q) in room::wall_pieces(s.doors, side, if side < 2 { d } else { w }) {
+                let point = |along: f32, y: f32| match side {
+                    0 => v(0.0, y, along),
+                    1 => v(w, y, along),
+                    2 => v(along, y, 0.0),
+                    _ => v(along, y, d),
+                };
+                edges.push((point(p, 0.0), point(q, 0.0)));
+                if !plan {
+                    // The posts: the room's corners and the sides of each doorway.
+                    edges.push((point(p, 0.0), point(p, h)));
+                    edges.push((point(q, 0.0), point(q, h)));
+                }
             }
+        }
+        if !plan {
             edges.extend([(v(0.0, h, 0.0), v(w, h, 0.0)), (v(w, h, 0.0), v(w, h, d)), (v(w, h, d), v(0.0, h, d)), (v(0.0, h, d), v(0.0, h, 0.0))]);
         }
         for (a, b) in edges {
@@ -395,6 +530,13 @@ pub fn draw(cv: &mut Canvas, room: &Room, view: View, live: &Live, t: f32) {
         }
     }
     if plan {
+        for it in room.items.iter().filter(|i| i.kind == room::Kind::Tree) {
+            if let Some((x, y)) = cam.project(V3::new(it.x, 0.0, it.z)) {
+                let r = it.w.min(it.d) / 2.0 * cam.scale;
+                cv.disc(x, y, r, it.kind.colour(), 0.75);
+                cv.disc(x, y, room::trunk_radius(it) * cam.scale, [0.42, 0.30, 0.20], 1.0);
+            }
+        }
         for it in room.items.iter().filter(|i| i.kind != room::Kind::Router) {
             if let Some((x, y)) = cam.project(V3::new(it.x, 0.0, it.z)) {
                 let name = it.kind.name();
@@ -492,18 +634,10 @@ pub fn draw(cv: &mut Canvas, room: &Room, view: View, live: &Live, t: f32) {
         }
     }
 
-    // 7. Warnings, bottom right, newest at the bottom.
-    for (k, a) in live.alerts.iter().take(4).enumerate() {
-        let w = Canvas::text_width(a, 1) + 10.0;
-        let y = cv.h as f32 - 30.0 - k as f32 * 16.0;
-        let x = cv.w as f32 - w - 6.0;
-        cv.fill_poly(&[(x, y - 3.0), (x + w, y - 3.0), (x + w, y + 11.0), (x, y + 11.0)], ALERT, 0.85);
-        cv.text(x + 5.0, y, a, 1, PAPER);
-    }
-    if let Some(b) = &live.banner {
-        let w = Canvas::text_width(b, 2) + 12.0;
-        cv.fill_poly(&[(6.0, 6.0), (6.0 + w, 6.0), (6.0 + w, 30.0), (6.0, 30.0)], PLAN_BG, 0.75);
-        cv.text(12.0, 10.0, b, 2, PAPER);
+    if let Some(name) = s.name {
+        if let Some((x, y)) = cam.project(V3::new(room.width / 2.0, if plan { 0.0 } else { room.height.min(3.0) }, if plan { 0.25 } else { room.depth / 2.0 })) {
+            cv.tag(x - Canvas::text_width(name, 1) / 2.0, y, name, PAPER);
+        }
     }
 }
 
@@ -631,31 +765,37 @@ fn circle(cam: &Camera, x: f32, z: f32, r: f32) -> Vec<V3> {
         .collect()
 }
 
+fn grid_step(size: f32) -> f32 {
+    if size > 60.0 { 10.0 } else if size > 15.0 { 2.0 } else { 0.5 }
+}
+
 /// The floor grid: every half metre indoors (as RuView), wider outdoors, with brighter centre lines.
 #[allow(clippy::cast_precision_loss)]
 fn draw_grid(cv: &mut Canvas, room: &Room, cam: &Camera) {
     let size = room.width.max(room.depth);
-    let step = if size > 60.0 { 10.0 } else if size > 15.0 { 2.0 } else { 0.5 };
+    let step = grid_step(size);
+    // Outdoors the grid is only a faint guide to size.
+    let alpha = if room.outdoor { 0.15 } else { 0.5 };
     let mut lines = Vec::new();
     let mut x = 0.0;
     while x <= room.width + 1e-3 {
-        lines.push((V3::new(x, 0.005, 0.0), V3::new(x, 0.005, room.depth), GRID, 0.5));
+        lines.push((V3::new(x, 0.005, 0.0), V3::new(x, 0.005, room.depth), GRID, alpha));
         x += step;
     }
     let mut z = 0.0;
     while z <= room.depth + 1e-3 {
-        lines.push((V3::new(0.0, 0.005, z), V3::new(room.width, 0.005, z), GRID, 0.5));
+        lines.push((V3::new(0.0, 0.005, z), V3::new(room.width, 0.005, z), GRID, alpha));
         z += step;
     }
-    lines.push((V3::new(room.width / 2.0, 0.006, 0.0), V3::new(room.width / 2.0, 0.006, room.depth), GRID_CENTRE, 0.35));
-    lines.push((V3::new(0.0, 0.006, room.depth / 2.0), V3::new(room.width, 0.006, room.depth / 2.0), GRID_CENTRE, 0.35));
+    if !room.outdoor {
+        lines.push((V3::new(room.width / 2.0, 0.006, 0.0), V3::new(room.width / 2.0, 0.006, room.depth), GRID_CENTRE, 0.35));
+        lines.push((V3::new(0.0, 0.006, room.depth / 2.0), V3::new(room.width, 0.006, room.depth / 2.0), GRID_CENTRE, 0.35));
+    }
     for (a, b, c, alpha) in lines {
         if let Some((p, q)) = segment(cam, a, b) {
             cv.line_a(p, q, 1.0, c, alpha);
         }
     }
-    let label = if step < 1.0 { "grid 0.5 m".to_string() } else { format!("grid {step:.0} m") };
-    cv.tag(10.0, cv.h as f32 - 16.0, &label, lighten(GRID, 0.5));
 }
 
 #[cfg(test)]
@@ -733,5 +873,24 @@ mod tests {
         let mut cv = Canvas::new(480, 320);
         draw(&mut cv, &w, room::preset(&w, Preset::Corner), &Live::default(), 0.0);
         assert_eq!(cv.px[0], pack(SKY_OUT), "sky at the top");
+    }
+
+    #[test]
+    fn several_spaces_draw_side_by_side_with_their_own_people() {
+        let (a, live) = scene();
+        let empty = Live::default();
+        let b = Room { width: 4.0, ..a.clone() };
+        let frame = Room { width: a.width + b.width, depth: a.depth, ..Room::default() };
+        let door = [Door { wall: 1, from: 1.0, to: 1.9 }];
+        let scenes = [
+            Scene { room: &a, live: &empty, at: (0.0, 0.0), doors: &door, name: Some("Home") },
+            Scene { room: &b, live: &live, at: (a.width, 0.0), doors: &[], name: Some("Shed") },
+        ];
+        let mut cv = Canvas::new(900, 600);
+        draw_spaces(&mut cv, &frame, View::Plan, &scenes, 0.0);
+        let p = pack(PERSON);
+        let xs: Vec<usize> = cv.px.iter().enumerate().filter(|(_, c)| **c == p).map(|(i, _)| i % cv.w).collect();
+        assert!(!xs.is_empty() && xs.iter().all(|x| *x > 450), "the person is only in the right-hand space");
+        assert_eq!(room::faces_with_doors(&a, &door).iter().filter(|f| f.room_wall).count(), 5);
     }
 }

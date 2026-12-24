@@ -2,3 +2,4 @@
 dist/
 test-local-*.log
 target-pub/
+.claude/worktrees/

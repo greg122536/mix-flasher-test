@@ -73,14 +73,64 @@ New projects you add are sorted into the right fold by themselves.
    - **USB stick or SD card:** only removable drives are offered, never a drive inside this
      computer. It's checked again just before writing.
    - **Pi helper:** a Raspberry Pi plugged into the other computer acts as its USB drive,
-     keyboard and mouse. Type the Pi's address and press **Set up** once. A terminal window
-     sets up the Pi, then it restarts. Pi Zero 2 W: use the port marked USB, not PWR. Pi 4 or
-     5: use the USB-C port.
-4. Press **Write**. It downloads, checks, writes, then reads the stick back to compare.
+     keyboard and mouse (see **Raspberry Pi helper** below). For a Pi you set up yourself, type
+     its address and press **Set up** once.
+4. Press **Download and write** (or the Pi button). It downloads, checks, writes, then reads
+   the stick back to compare.
+
+If you know the other computer's disk, fill in **Only this disk** (part of its model name,
+and/or its size in GB). The install then stops, writing nothing, unless exactly one built-in
+disk matches. This works for hands-off Ubuntu Server only; with other systems you pick the
+disk yourself on the other computer.
 
 **Booting the other computer:** pick its brand under **Control the other computer** to see
 which key opens its boot menu. With the Pi helper, press **Keep pressing it for 20 s**, then
 switch the computer on. The arrow keys, Enter, typing and the mouse work from Mix Flasher.
+
+## Raspberry Pi helper
+
+Only use it on computers you own. **Which Pi works:** Pi Zero, Zero W and Zero 2 W (port
+marked USB, not PWR), Pi 4 and Pi 5 (USB-C port), and a Compute Module 4 with a microSD slot
+(IO board's micro-USB port). A Pi 3, 3B+ or 2 can't act as a USB device.
+
+1. Open **Pi helper**. Pick your Pi; the picture shows which port goes where.
+2. Pick the kind:
+   - **Controlled from this computer:** it waits and does nothing until you press a button in
+     Mix Flasher.
+   - **Carries everything:** you load the job beforehand and it runs on its own, but never
+     just because it was plugged in.
+3. Pick how it reaches this computer: home Wi-Fi, a network cable, or the USB cable. While
+   the Pi is in the other computer, this computer can only reach it over Wi-Fi or a network
+   cable.
+4. Put a microSD card (16 GB or more) in this computer and press **Download and write the
+   card**. It gets Raspberry Pi OS Lite and the helper. **See everything that goes on the Pi**
+   shows the files first. The Pi lets in only this computer's SSH key, and that user may run
+   only the helper as root.
+5. Start the Pi, wait a few minutes, press **Look for the helper**.
+
+**Controlled:** on **Install a system**, choose what to install and press **Send to the Pi and
+start the install**. It sends the image if the Pi doesn't have it, shows progress, plugs it in
+as a USB drive and presses the boot-menu key. Turn on or restart the other computer then. The
+Pi can't see the other computer's screen, so watch that for how the install is going.
+
+**Carries everything:** choose **Load it onto a "carries everything" helper**, the way to start
+it, and how long it stays usable. A hands-off install still asks you to type ERASE.
+
+- **Button:** a push button between header pin 9 (ground) and pin 11 (GPIO17), the 5th and
+  6th pins of the inner row counting from the SD card end. No resistor. Wire it with the Pi
+  unplugged.
+- **Code** (Pi 4 and 5): Mix Flasher shows a 6-digit code once. Type it on a keyboard plugged
+  into the Pi and press Enter. Five wrong tries cancel the job.
+
+Then plug the Pi into the other computer. Wait for two short blinks again and again (armed),
+hold the button for 3 seconds (or type the code), and when the light blinks fast, restart the
+other computer. The Pi presses the boot-menu key for 2 minutes. If a boot menu appears, choose
+the USB drive with that computer's own keyboard. A Pi Zero is best powered by a charger in
+its PWR port as well, so it stays on during the restart.
+
+A job works once. It also stops working after its expiry date, or after 10 power-ups (a Pi
+with no network can't tell the date while it's off). Light: steady blinking = checking; two
+short blinks = armed; very fast = running; on = done; long flashes = refused.
 
 ## Plug in a board
 

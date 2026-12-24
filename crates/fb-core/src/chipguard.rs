@@ -17,7 +17,14 @@ pub fn refuse(program: &str, args: &[String]) -> Option<String> {
     let a: Vec<String> = args.iter().map(|s| s.to_ascii_lowercase()).collect();
     let has = |w: &str| a.iter().any(|x| x == w);
     let any_contains = |w: &str| a.iter().any(|x| x.contains(w));
+    // A command run with the system's password window is checked as the command it runs.
+    if matches!(name.as_str(), "pkexec" | "sudo") {
+        let rest: Vec<String> = args.iter().skip_while(|x| x.starts_with('-')).cloned().collect();
+        return rest.split_first().and_then(|(p, r)| refuse(p, r));
+    }
     let why = match name.as_str() {
+        "nvflash" | "nvflash64" => (a.iter().any(|x| matches!(x.as_str(), "-4" | "-5" | "-6") || x.contains("override"))).then_some("The override switches write a BIOS made for another card or chip; the card won't start with it."),
+        "amdvbflash" | "atiflash" | "amdvbflashlnx" => (a.iter().any(|x| x.starts_with("-f"))).then_some("The force switches write a BIOS made for another card; the card won't start with it."),
         "espefuse" => {
             let read_only = ["summary", "dump", "adc_info", "get_custom_mac", "check_error"];
             (!a.iter().any(|x| read_only.contains(&x.as_str()))).then_some("Changing an ESP32's eFuses can't be undone and can stop it starting.")
@@ -147,6 +154,20 @@ mod tests {
 
     fn r(p: &str, a: &str) -> Option<String> {
         refuse(p, &a.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn graphics_tools_cant_override_or_force() {
+        let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(refuse("nvflash", &v("--index=0 -6 x.rom")).is_some());
+        assert!(refuse("nvflash", &v("--overridesub x.rom")).is_some());
+        assert!(refuse("nvflash", &v("--index=0 x.rom")).is_none());
+        assert!(refuse("nvflash", &v("--save b.rom")).is_none());
+        assert!(refuse("amdvbflash", &v("-f -p 0 x.rom")).is_some());
+        assert!(refuse("amdvbflash", &v("-p 0 x.rom")).is_none());
+        assert!(refuse("pkexec", &v("nvflash -5 x.rom")).is_some(), "the password window doesn't hide it");
+        assert!(refuse("sudo", &v("-E espefuse burn_efuse X")).is_some());
+        assert!(refuse("pkexec", &v("dd if=a of=b")).is_none());
     }
 
     #[test]

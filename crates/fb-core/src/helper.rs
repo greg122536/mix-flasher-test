@@ -22,6 +22,10 @@ pub struct Status {
     pub state: String,
     pub drive: String,
     pub images: Vec<String>,
+    /// "controlled" or "carries" (see [`crate::pihelper::Kind`]).
+    pub kind: String,
+    /// The job kept on a "carries everything" helper, in words; empty if none.
+    pub job: String,
 }
 
 #[must_use]
@@ -33,7 +37,17 @@ pub fn parse_status(out: &str) -> Option<Status> {
         state: v["state"].as_str().unwrap_or("").to_string(),
         drive: v["drive"].as_str().unwrap_or("").to_string(),
         images: v["images"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+        kind: v["kind"].as_str().unwrap_or("controlled").to_string(),
+        job: v["job"]["image"].as_str().map(|i| match v["job"]["problem"].as_str() {
+            Some(p) => format!("Job on the Pi: {i}. It will not run: {p}"),
+            None => format!("Job on the Pi: {i}, started by the {}. {}", v["job"]["method"].as_str().unwrap_or("button"), v["job_state"].as_str().unwrap_or("")),
+        }).unwrap_or_default(),
     })
+}
+
+/// Whether the Pi already has this very image.
+pub fn has_image(target: &str, name: &str, sha256: &str) -> bool {
+    run(target, &["have", name, sha256]).is_ok_and(|o| o.lines().any(|l| l.trim() == "YES"))
 }
 
 /// The one-time setup, run in a terminal.

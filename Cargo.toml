@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fb-core", "crates/mix-flasher"]
+members = ["crates/fb-core", "crates/mix-flasher", "crates/mix-flasher-hub"]
 
 [workspace.package]
 version = "0.1.0"

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::connect::{self, Board, Highlight};
 use crate::deps;
 use crate::install::{self, Op, Until};
+use crate::output::{self, strip_ansi};
 
 /// What the runner needs from the app (or from a test).
 pub trait Host {
@@ -53,6 +54,10 @@ pub fn exec_streaming(program: &str, args: &[String], cwd: Option<&Path>, mut li
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     }
     let mut cmd = Command::new(program);
+    // arduino-cli colours its output even into a pipe unless told not to.
+    if Path::new(program).file_name().is_some_and(|n| n == "arduino-cli") && !args.iter().any(|a| a == "--no-color") {
+        cmd.arg("--no-color");
+    }
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(d) = cwd {
         cmd.current_dir(d);
@@ -83,6 +88,10 @@ pub fn exec_streaming(program: &str, args: &[String], cwd: Option<&Path>, mut li
     drop(tx);
     let mut all = String::new();
     for l in rx {
+        let l = strip_ansi(&l);
+        if l.is_empty() {
+            continue;
+        }
         line(&l);
         all.push_str(&l);
         all.push('\n');
@@ -178,49 +187,180 @@ fn ensure_tools(host: &mut dyn Host, names: &[&str]) -> Result<(), String> {
     if !host.confirm(&format!("Mix Flasher needs {list} for this, and it isn't installed. Install it now? Your password will be asked by the system.")) {
         return Err(format!("Stopped: {list} is needed."));
     }
-    for (line, words) in install_argv(&missing)? {
-        let (prog, args) = words.split_first().ok_or("empty install command")?;
+    let need_pipx = !host.has("pipx");
+    let results = install_each_with(deps::family(), deps::aur_helper(), need_pipx, &missing, &mut |line, prog, args| {
         host.say(&format!("$ {line}"));
-        let (code, out) = host.exec(prog, args, None).map_err(|e| format!("Couldn't start the installer: {e}"))?;
-        if code != 0 {
-            return Err(format!("Installing {list} didn't work: {}", out.lines().last().unwrap_or("")));
-        }
-    }
-    Ok(())
+        host.exec(prog, args, None)
+    });
+    summarize(&results)
 }
 
-/// The commands that install `missing` on this system, each as the line shown to people and the
-/// words to run: `sudo` becomes `pkexec` (the system's own password window) and the package
-/// manager is told not to ask again, since the person already said yes in the app.
-pub fn install_argv(missing: &[&'static deps::Tool]) -> Result<Vec<(String, Vec<String>)>, String> {
-    let mut out = Vec::new();
-    for line in deps::install_commands(deps::family(), missing) {
-        if line.starts_with('#') || line.starts_with("Install with") {
-            return Err(format!("Mix Flasher can't install this on your system automatically: {}", line.trim_start_matches("# ")));
-        }
-        let mut words: Vec<String> = line.split_whitespace().map(String::from).collect();
-        if words.first().is_some_and(|w| w == "sudo") {
-            words[0] = "pkexec".into();
-        }
-        if words.iter().any(|w| w == "pacman" || w == "apt" || w == "dnf" || w == "zypper") {
-            words.push(if words.iter().any(|w| w == "pacman") { "--noconfirm".into() } else { "-y".into() });
-        }
-        out.push((line, words));
+/// What happened to one tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Installed,
+    /// Has to be installed in a terminal window, where the AUR helper asks its own questions.
+    NeedsTerminal(String),
+    /// Left alone, with the reason.
+    Skipped(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolResult {
+    pub tool: &'static deps::Tool,
+    pub outcome: Outcome,
+}
+
+/// Runs one install command: the line shown to people, the program and its words.
+type Runner<'a> = dyn FnMut(&str, &str, &[String]) -> io::Result<(i32, String)> + 'a;
+
+/// Installs what can be installed here and says what happened to every tool. The distro's
+/// packages go together (one password prompt); one tool that can't be installed never stops
+/// the others. Output lines go to `say`.
+pub fn install_each(missing: &[&'static deps::Tool], mut say: impl FnMut(&str)) -> Vec<ToolResult> {
+    let need_pipx = !deps::on_path("pipx");
+    install_each_with(deps::family(), deps::aur_helper(), need_pipx, missing, &mut |line, prog, args| {
+        say(&format!("$ {line}"));
+        exec_streaming(prog, args, None, &mut say)
+    })
+}
+
+/// The command for the distro's packages: the line shown, and the words run. `sudo` becomes
+/// `pkexec` (the system's own password window) and the package manager is told not to ask
+/// again, since the person already said yes in the app.
+pub fn system_command(fam: deps::Family, pkgs: &[&str]) -> Option<(String, Vec<String>)> {
+    let (line, yes) = match fam {
+        deps::Family::Arch => ("sudo pacman -S --needed", "--noconfirm"),
+        deps::Family::Debian => ("sudo apt install", "-y"),
+        deps::Family::Fedora => ("sudo dnf install", "-y"),
+        deps::Family::Suse => ("sudo zypper install", "-y"),
+        deps::Family::Other => return None,
+    };
+    let line = format!("{line} {}", pkgs.join(" "));
+    let mut words: Vec<String> = line.split_whitespace().map(String::from).collect();
+    words[0] = "pkexec".into();
+    words.push(yes.into());
+    Some((line, words))
+}
+
+/// Why an installer command didn't work, from its exit code and output.
+fn why_failed(res: io::Result<(i32, String)>) -> Result<(), (String, String)> {
+    match res {
+        Ok((0, _)) => Ok(()),
+        // pkexec's own codes: the window was closed, or the password was wrong.
+        Ok((126 | 127, out)) => Err(("Not installed: the password window was closed, or the password wasn't accepted.".into(), out)),
+        Ok((_, out)) => Err((format!("The installer stopped: {}", out.lines().last().unwrap_or("no message")), out)),
+        Err(e) => Err((format!("Couldn't start the installer: {e}"), String::new())),
     }
-    Ok(out)
+}
+
+fn install_each_with(fam: deps::Family, helper: Option<&str>, need_pipx: bool, missing: &[&'static deps::Tool], run: &mut Runner<'_>) -> Vec<ToolResult> {
+    let mut system: Vec<(&'static deps::Tool, &'static str)> = Vec::new();
+    let mut pipx: Vec<(&'static deps::Tool, &'static str)> = Vec::new();
+    let mut aur: Vec<(&'static deps::Tool, &'static str)> = Vec::new();
+    let mut results: Vec<ToolResult> = Vec::new();
+    for &tool in missing {
+        match deps::route(fam, tool) {
+            deps::Route::System(p) => system.push((tool, p)),
+            deps::Route::Pipx(p) => pipx.push((tool, p)),
+            deps::Route::Aur(p) => aur.push((tool, p)),
+            deps::Route::Manual => results.push(ToolResult { tool, outcome: Outcome::Skipped(deps::manual_reason(tool)) }),
+        }
+    }
+
+    // pipx itself comes first, if something needs it and it wasn't asked for.
+    let mut extra: Vec<&str> = Vec::new();
+    if !pipx.is_empty() && need_pipx && !system.iter().any(|(t, _)| t.name == "pipx") {
+        if let Some(p) = deps::TOOLS.iter().find(|t| t.name == "pipx").and_then(|t| match deps::route(fam, t) {
+            deps::Route::System(p) => Some(p),
+            _ => None,
+        }) {
+            extra.push(p);
+        }
+    }
+
+    while !system.is_empty() || !extra.is_empty() {
+        let pkgs: Vec<&str> = system.iter().map(|(_, p)| *p).chain(extra.iter().copied()).collect();
+        let Some((line, words)) = system_command(fam, &pkgs) else { break };
+        let res = why_failed(run(&line, &words[0], &words[1..]));
+        let outcome = match res {
+            Ok(()) => Outcome::Installed,
+            Err((why, out)) => {
+                // pacman installs nothing if one name is unknown: leave that one out and go on.
+                let before = system.len();
+                system.retain(|(tool, p)| {
+                    let unknown = out.lines().any(|l| l.trim_end().ends_with(&format!("target not found: {p}")));
+                    if unknown {
+                        results.push(ToolResult { tool, outcome: Outcome::Skipped(format!("Your system's package lists have no \u{201c}{p}\u{201d}. Update your system, then try again.")) });
+                    }
+                    !unknown
+                });
+                if system.len() < before {
+                    continue;
+                }
+                Outcome::Failed(why)
+            }
+        };
+        results.extend(system.drain(..).map(|(tool, _)| ToolResult { tool, outcome: outcome.clone() }));
+        extra.clear();
+    }
+
+    for (tool, p) in pipx {
+        let args = vec!["install".to_string(), p.to_string()];
+        let outcome = match why_failed(run(&format!("pipx install {p}"), "pipx", &args)) {
+            Ok(()) => Outcome::Installed,
+            Err((why, _)) => Outcome::Failed(why),
+        };
+        results.push(ToolResult { tool, outcome });
+    }
+
+    if !aur.is_empty() {
+        let pkgs = aur.iter().map(|(_, p)| *p).collect::<Vec<_>>().join(" ");
+        for (tool, _) in aur {
+            let outcome = match helper {
+                Some(h) => Outcome::NeedsTerminal(format!("{h} -S --needed {pkgs}")),
+                None => Outcome::Skipped(deps::no_aur_helper_reason(tool)),
+            };
+            results.push(ToolResult { tool, outcome });
+        }
+    }
+    results
+}
+
+/// Ok if everything was installed, otherwise one message naming what wasn't and why.
+fn summarize(results: &[ToolResult]) -> Result<(), String> {
+    let problems: Vec<String> = results
+        .iter()
+        .filter_map(|r| match &r.outcome {
+            Outcome::Installed => None,
+            Outcome::NeedsTerminal(cmd) => Some(format!("{}: run \u{201c}{cmd}\u{201d} in a terminal (Setup does this for you), then try again.", r.tool.name)),
+            Outcome::Skipped(why) | Outcome::Failed(why) => Some(format!("{}: {why}", r.tool.name)),
+        })
+        .collect();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
 }
 
 /// Installs every missing tool in `missing`, passing output lines to `say`.
-pub fn install_tools(missing: &[&'static deps::Tool], mut say: impl FnMut(&str)) -> Result<(), String> {
-    for (line, words) in install_argv(missing)? {
-        let (prog, args) = words.split_first().ok_or("empty install command")?;
-        say(&format!("$ {line}"));
-        let (code, out) = exec_streaming(prog, args, None, &mut say).map_err(|e| format!("Couldn't start the installer: {e}"))?;
-        if code != 0 {
-            return Err(format!("Installing didn't work: {}", out.lines().last().unwrap_or("")));
-        }
+pub fn install_tools(missing: &[&'static deps::Tool], say: impl FnMut(&str)) -> Result<(), String> {
+    summarize(&install_each(missing, say))
+}
+
+/// A failed build: what's wrong in plain words, and where the full output was kept.
+fn build_fail(logs: &Path, board: Board, what: &str, out: &str) -> String {
+    let mut text = match output::summarize_build(board, out) {
+        Some(s) => format!("{what} didn't work.\n\n{s}"),
+        None => fail(board, what, out),
+    };
+    match output::save_build_log(logs, out) {
+        Ok(p) => text.push_str(&format!("\n\nThe full output is in {}", p.display())),
+        Err(e) => text.push_str(&format!("\n\nThe full output couldn't be saved: {e}")),
     }
-    Ok(())
+    text
 }
 
 /// Runs every step. Ok(()) when the board has everything on it.
@@ -259,7 +399,9 @@ pub fn run(board: Board, ops: &[Op], host: &mut dyn Host) -> Result<(), String> 
                 let program = resolve(host, program);
                 let (code, out) = host.exec(&program, &args, cwd.as_deref()).map_err(|e| format!("Couldn't start {program}: {e}"))?;
                 if code != 0 {
-                    return Err(fail(board, what, &out));
+                    let first = args.first().map(String::as_str);
+                    let build = (program == "arduino-cli" && first == Some("compile")) || (program == "pio" && first == Some("run"));
+                    return Err(if build { build_fail(&output::log_dir(), board, what, &out) } else { fail(board, what, &out) });
                 }
             }
             Op::Download { what, url, sha256, size, to } => download(host, what, url, sha256.as_deref(), *size, to)?,
@@ -297,7 +439,7 @@ pub fn run(board: Board, ops: &[Op], host: &mut dyn Host) -> Result<(), String> 
                 let args: Vec<String> = ["run", "-d", &dir.display().to_string(), "-e", &env, "-t", "upload", "--upload-port", &port].iter().map(|s| (*s).to_string()).collect();
                 let (code, out) = host.exec("pio", &args, None).map_err(|e| format!("Couldn't start PlatformIO: {e}"))?;
                 if code != 0 {
-                    return Err(fail(board, "Building and writing", &out));
+                    return Err(build_fail(&output::log_dir(), board, "Building and writing", &out));
                 }
             }
             Op::CopyUf2 { file } => {
@@ -331,6 +473,16 @@ pub fn run(board: Board, ops: &[Op], host: &mut dyn Host) -> Result<(), String> 
                 let dir = if dir.is_file() { loose_sketch(dir)? } else { dir.clone() };
                 let ops = install::sketch_dir_ops(*board, &dir, &install::Dirs::standard())?;
                 run(*board, &ops, host)?;
+            }
+            Op::Unzip { zip, member, sha256, size, to } => crate::unpack::zip_member(zip, member, *size, sha256, to)?,
+            Op::FlipperUpdate { package } => {
+                let package = crate::unpack::update_package(package)?;
+                let port = host.port().ok_or("The Flipper isn't plugged in.")?;
+                crate::flipper::copy_update(&port, &package.dir, &package.files, &mut |l| host.say(l))?;
+                if host.cancelled() {
+                    return Err("Stopped. The update was copied but not started.".into());
+                }
+                crate::flipper::start_update(&port, &package.dir, &mut |l| host.say(l))?;
             }
             Op::FlipperFileFrom { file, dest } => {
                 let port = host.port().ok_or("The Flipper isn't plugged in.")?;
@@ -459,7 +611,7 @@ fn container_build(board: Board, host: &mut dyn Host, dir: &Path, env: &str) -> 
     ]);
     let (code, out) = host.exec(engine, &args, None).map_err(|e| format!("Couldn't start {engine}: {e}"))?;
     if code != 0 {
-        return Err(fail(board, "Building and writing", &out));
+        return Err(build_fail(&output::log_dir(), board, "Building and writing", &out));
     }
     if pico {
         let uf2 = dir.join(".pio/build").join(env).join("firmware.uf2");
@@ -524,7 +676,7 @@ pub fn read_lines(port: &str, secs: u64, mut line: impl FnMut(&str)) -> io::Resu
     while start.elapsed().as_secs() < secs {
         buf.clear();
         if r.read_line(&mut buf)? > 0 {
-            line(buf.trim_end());
+            line(&strip_ansi(buf.trim_end()));
         }
     }
     Ok(())
@@ -636,6 +788,54 @@ mod tests {
         h.exit = 1;
         let e = run(Board::Uno, &uno_plan(), &mut h).unwrap_err();
         assert!(e.contains("didn't work"));
+    }
+
+    fn tools(names: &[&str]) -> Vec<&'static deps::Tool> {
+        deps::TOOLS.iter().filter(|t| names.contains(&t.name)).collect()
+    }
+
+    fn outcome<'a>(r: &'a [ToolResult], name: &str) -> &'a Outcome {
+        &r.iter().find(|x| x.tool.name == name).unwrap().outcome
+    }
+
+    #[test]
+    fn an_aur_tool_never_goes_to_pacman_and_never_fails_the_rest() {
+        let mut ran = Vec::new();
+        let r = install_each_with(deps::Family::Arch, Some("paru"), false, &tools(&["picotool", "esptool", "mpremote"]), &mut |line, prog, args| {
+            ran.push(format!("{line} | {prog} {}", args.join(" ")));
+            Ok((0, String::new()))
+        });
+        assert_eq!(ran, ["sudo pacman -S --needed esptool | pkexec pacman -S --needed esptool --noconfirm", "pipx install mpremote | pipx install mpremote"]);
+        assert_eq!(*outcome(&r, "esptool"), Outcome::Installed);
+        assert_eq!(*outcome(&r, "picotool"), Outcome::NeedsTerminal("paru -S --needed picotool".into()));
+        // No helper: skipped with the reason, the rest still installed.
+        let r = install_each_with(deps::Family::Arch, None, false, &tools(&["picotool", "esptool"]), &mut |_, _, _| Ok((0, String::new())));
+        assert!(matches!(outcome(&r, "picotool"), Outcome::Skipped(w) if w.contains("optional") && w.contains("BOOTSEL") && w.contains("paru")));
+        assert_eq!(*outcome(&r, "esptool"), Outcome::Installed);
+    }
+
+    #[test]
+    fn an_unknown_package_is_left_out_and_a_cancelled_password_is_reported() {
+        let mut calls = 0;
+        let r = install_each_with(deps::Family::Arch, None, false, &tools(&["esptool", "avrdude"]), &mut |_, _, _| {
+            calls += 1;
+            Ok(if calls == 1 { (1, "error: target not found: esptool\n".into()) } else { (0, String::new()) })
+        });
+        assert_eq!(calls, 2);
+        assert!(matches!(outcome(&r, "esptool"), Outcome::Skipped(_)));
+        assert_eq!(*outcome(&r, "avrdude"), Outcome::Installed);
+        // A failure in one group doesn't stop pipx.
+        let r = install_each_with(deps::Family::Arch, None, true, &tools(&["avrdude", "mpremote"]), &mut |_, prog, _| Ok((if prog == "pkexec" { 126 } else { 0 }, String::new())));
+        assert!(matches!(outcome(&r, "avrdude"), Outcome::Failed(w) if w.contains("password")));
+        assert_eq!(*outcome(&r, "mpremote"), Outcome::Installed);
+    }
+
+    #[test]
+    fn a_failed_build_shows_the_cause_and_keeps_the_log() {
+        let logs = std::env::temp_dir().join(format!("mf-buildfail-{}", std::process::id()));
+        let e = build_fail(&logs, Board::Uno, "Building it", "x.ino:2:10: fatal error: Servo.h: No such file or directory\nError during build: exit status 1\n");
+        assert!(e.contains("x.ino:2:10") && e.contains("Servo") && e.contains("The full output is in "), "{e}");
+        let _ = fs::remove_dir_all(&logs);
     }
 
     #[test]

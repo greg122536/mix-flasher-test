@@ -33,7 +33,7 @@ impl DeviceKind {
             DeviceKind::Tv => "TV or streamer",
             DeviceKind::Speaker => "Speaker",
             DeviceKind::Printer => "Printer",
-            DeviceKind::Camera => "Camera",
+            DeviceKind::Camera => "Possible camera (unsure)",
             DeviceKind::Watch => "Watch",
             DeviceKind::GameConsole => "Game console",
             DeviceKind::Router => "Router or access point",
@@ -51,7 +51,7 @@ impl DeviceKind {
             DeviceKind::Tv => "TV",
             DeviceKind::Speaker => "SP",
             DeviceKind::Printer => "PR",
-            DeviceKind::Camera => "CA",
+            DeviceKind::Camera => "C?",
             DeviceKind::Watch => "WA",
             DeviceKind::GameConsole => "GC",
             DeviceKind::Router => "AP",
@@ -120,6 +120,14 @@ fn has(s: &str, words: &[&str]) -> bool {
     words.iter().any(|w| s.contains(w))
 }
 
+/// Makers known for network cameras (some make other things too, so it's only ever "possible").
+const CAMERA_MAKERS: &[&str] = &["hikvision", "dahua", "reolink", "amcrest", "axis communications", "wyze", "ezviz", "foscam", "uniview", "arlo", "ring llc"];
+
+/// Like `has`, but each word must start a word, so "arlo" doesn't match "Carlo".
+fn has_word(s: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| s.match_indices(w).any(|(i, _)| !s[..i].chars().next_back().is_some_and(char::is_alphanumeric)))
+}
+
 /// Best guess at what a device is, with how sure and why.
 pub fn classify(c: &Clues) -> Guess {
     let host = c.hostname.as_deref().unwrap_or("").to_lowercase();
@@ -137,15 +145,20 @@ pub fn classify(c: &Clues) -> Guess {
         (&["echo", "homepod", "sonos", "google-home", "nest-mini", "nest-audio"], DeviceKind::Speaker, "its name"),
         (&["printer", "epson", "brother", "canon", "hp-", "officejet", "laserjet"], DeviceKind::Printer, "its name"),
         (&["xbox", "playstation", "ps4", "ps5", "nintendo", "switch", "steamdeck", "steam-deck"], DeviceKind::GameConsole, "its name"),
-        (&["camera", "cam-", "wyze", "ring-", "blink", "reolink", "eufy"], DeviceKind::Camera, "its name"),
+        (&["camera", "cam-", "ipcam", "wyze", "ring-", "blink", "reolink", "eufy", "hikvision", "dahua", "amcrest", "ezviz", "foscam", "arlo-"], DeviceKind::Camera, "its name"),
         (&["ruview-node", "esp32", "esp-", "mix-flasher", "meshtastic"], DeviceKind::Sensor, "its name"),
         (&["tasmota", "shelly", "esphome", "openbeken", "wled", "tuya", "smartplug", "bulb", "hue"], DeviceKind::SmartHome, "its name"),
         (&["router", "gateway", "openwrt", "unifi", "eero", "orbi", "deco"], DeviceKind::Router, "its name"),
     ];
     for (words, kind, why) in by_name {
         if !host.is_empty() && has(&host, words) {
-            return g(*kind, 0.85, why);
+            // A name alone never makes a camera sure.
+            return g(*kind, if *kind == DeviceKind::Camera { 0.6 } else { 0.85 }, why);
         }
+    }
+    // Camera makers come before services: cameras often offer SSH or file sharing too.
+    if has_word(&vendor, CAMERA_MAKERS) {
+        return g(DeviceKind::Camera, 0.6, "its maker makes cameras");
     }
     // Services it announces.
     if has(&svc, &["_googlecast", "_airplay", "_raop"]) && !has(&svc, &["_companion-link"]) {
@@ -173,7 +186,6 @@ pub fn classify(c: &Clues) -> Guess {
         (&["intel corporate", "dell", "lenovo", "hewlett packard", "asustek", "micro-star", "gigabyte", "framework"], DeviceKind::Computer, 0.5),
         (&["netgear", "tp-link", "ubiquiti", "eero", "arris", "technicolor", "sagemcom", "linksys"], DeviceKind::Router, 0.4),
         (&["seiko epson", "brother industries", "canon inc"], DeviceKind::Printer, 0.6),
-        (&["wyze", "ring llc", "arlo", "reolink", "hikvision", "dahua"], DeviceKind::Camera, 0.6),
     ];
     for (words, kind, conf) in by_vendor {
         if has(&vendor, words) {
@@ -284,6 +296,22 @@ mod tests {
         assert_eq!(private.kind, DeviceKind::Phone);
         assert!(private.reason.contains("private"));
         assert_eq!(classify(&clue(None, None, &[], PLAIN)).kind, DeviceKind::Unknown);
+    }
+
+    #[test]
+    fn camera_makers_are_only_ever_possible_cameras() {
+        for v in [
+            "Hangzhou Hikvision Digital Technology Co.,Ltd.", "Zhejiang Dahua Technology Co., Ltd.", "Reolink Innovation Limited", "Amcrest Technologies", "Axis Communications AB",
+            "Wyze Labs Inc", "Hangzhou Ezviz Software Co.,Ltd.", "Shenzhen Foscam Intelligent Technology", "Zhejiang Uniview Technologies", "Arlo Technology", "Ring LLC",
+        ] {
+            let got = classify(&clue(None, Some(v), &["_ssh._tcp"], PLAIN));
+            assert_eq!(got.kind, DeviceKind::Camera, "{v}");
+            assert!(got.confidence < 0.9);
+            assert_eq!(got.kind.label(), "Possible camera (unsure)");
+        }
+        for v in ["Carlo Gavazzi", "Spring Engineering Ltd", "Praxis Communications"] {
+            assert_ne!(classify(&clue(None, Some(v), &[], PLAIN)).kind, DeviceKind::Camera, "{v}");
+        }
     }
 
     #[test]

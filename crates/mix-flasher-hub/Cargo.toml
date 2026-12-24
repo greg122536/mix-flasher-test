@@ -1,0 +1,8 @@
+[package]
+name = "mix-flasher-hub"
+version.workspace = true
+edition.workspace = true
+description = "The Mix Flasher Live view on a Raspberry Pi with a 3.5 inch touch screen (no desktop needed)"
+
+[dependencies]
+fb-core = { path = "../fb-core" }

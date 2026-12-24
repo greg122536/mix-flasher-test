@@ -24,6 +24,62 @@ pub struct Settings {
     pub ssh_keys: Vec<String>,
     /// Allow SSH logins with the password too (on when no key is given).
     pub ssh_password: bool,
+    /// Erase only a disk like this one; the install stops if there isn't exactly one.
+    pub disk: Option<DiskMatch>,
+}
+
+/// What the person knows about the other computer's disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskMatch {
+    /// Part of the model name, lower case; empty if not known.
+    pub model: String,
+    /// Size in GB (1000^3 bytes), as printed on the drive; matched within 3%.
+    pub gb: Option<u64>,
+}
+
+impl DiskMatch {
+    /// From the two boxes as typed. `None` when both are empty.
+    pub fn parse(model: &str, gb: &str) -> Result<Option<DiskMatch>, String> {
+        let model = model.trim().to_ascii_lowercase();
+        let gb = gb.trim();
+        if model.len() > 60 || !model.chars().all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c)) {
+            return Err("Disk model: letters, digits, spaces, dots and dashes only.".into());
+        }
+        let gb = match gb {
+            "" => None,
+            t => Some(t.parse::<u64>().ok().filter(|n| (1..=100_000).contains(n)).ok_or("Disk size: a whole number of GB, such as 500.")?),
+        };
+        Ok((!model.is_empty() || gb.is_some()).then_some(DiskMatch { model, gb }))
+    }
+}
+
+/// Stands in the storage settings until the check on the other computer has found the disk.
+const UNCHECKED: &str = "/dev/mix-flasher-not-checked";
+
+/// Runs on the other computer before anything is touched: finds the one built-in disk that
+/// matches and writes its path into the settings, or stops the install.
+#[must_use]
+pub fn disk_check_script(m: &DiskMatch) -> String {
+    let (lo, hi) = match m.gb {
+        Some(g) => (g * 970_000_000, g * 1_030_000_000),
+        None => (0, u64::MAX >> 1),
+    };
+    format!(
+        r#"sys="${{SYS:-/sys}}"; cfg="${{CFG:-/autoinstall.yaml}}"; found=""; n=0
+for d in "$sys"/block/sd* "$sys"/block/nvme* "$sys"/block/vd* "$sys"/block/mmcblk[0-9] "$sys"/block/mmcblk[0-9][0-9]; do
+  [ -r "$d/size" ] || continue
+  case "$(readlink -f "$d")" in */usb[0-9]*/*) continue ;; esac
+  bytes=$(( $(cat "$d/size") * 512 ))
+  [ "$bytes" -ge {lo} ] && [ "$bytes" -le {hi} ] || continue
+  model=$(cat "$d/device/model" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  case "$model" in *'{model}'*) ;; *) continue ;; esac
+  found="/dev/${{d##*/}}"; n=$((n + 1))
+done
+if [ "$n" != 1 ]; then echo "Mix Flasher: $n disks match the one you described. Nothing was written."; exit 1; fi
+sed -i "s|{UNCHECKED}|$found|" "$cfg"
+"#,
+        model = m.model,
+    )
 }
 
 pub fn check_hostname(h: &str) -> Result<(), String> {
@@ -79,7 +135,7 @@ pub fn hash_password(password: &str) -> Result<String, String> {
 /// `/autoinstall.yaml` (JSON is valid YAML, and escapes everything safely).
 #[must_use]
 pub fn autoinstall_yaml(s: &Settings) -> String {
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "autoinstall": {
             "version": 1,
             "locale": "en_US.UTF-8",
@@ -91,6 +147,10 @@ pub fn autoinstall_yaml(s: &Settings) -> String {
             "shutdown": "poweroff",
         }
     });
+    if let Some(m) = &s.disk {
+        v["autoinstall"]["storage"]["layout"]["match"] = serde_json::json!({ "path": UNCHECKED });
+        v["autoinstall"]["early-commands"] = serde_json::json!([["sh", "-c", disk_check_script(m)]]);
+    }
     format!("# Made by Mix Flasher. Ubuntu's hands-off install settings.\n{}\n", serde_json::to_string_pretty(&v).unwrap_or_default())
 }
 
@@ -174,12 +234,48 @@ mod tests {
 
     #[test]
     fn the_settings_file_has_no_password_and_escapes_text() {
-        let s = Settings { hostname: "srv".into(), username: "sam".into(), real_name: "G \"quoted\"\nname".into(), password_hash: "$6$salt$hash".into(), ssh_keys: vec![], ssh_password: false };
+        let s = Settings { hostname: "srv".into(), username: "sam".into(), real_name: "G \"quoted\"\nname".into(), password_hash: "$6$salt$hash".into(), ssh_keys: vec![], ssh_password: false, disk: None };
         let y = autoinstall_yaml(&s);
         let v: serde_json::Value = serde_json::from_str(y.split_once('\n').unwrap().1).unwrap();
         assert_eq!(v["autoinstall"]["identity"]["realname"], "G \"quoted\"\nname");
         assert_eq!(v["autoinstall"]["ssh"]["allow-pw"], true, "no key: password login stays on");
         assert_eq!(v["autoinstall"]["shutdown"], "poweroff");
+    }
+
+    #[test]
+    fn a_stated_disk_is_checked_before_erasing() {
+        assert_eq!(DiskMatch::parse(" ", "").unwrap(), None);
+        assert!(DiskMatch::parse("a'; reboot", "").is_err());
+        assert!(DiskMatch::parse("", "half").is_err());
+        let m = DiskMatch::parse("Samsung SSD", "500").unwrap().unwrap();
+        let s = Settings { hostname: "srv".into(), username: "sam".into(), real_name: "sam".into(), password_hash: "$6$s$h".into(), ssh_keys: vec![], ssh_password: true, disk: Some(m.clone()) };
+        let v: serde_json::Value = serde_json::from_str(autoinstall_yaml(&s).split_once('\n').unwrap().1).unwrap();
+        assert_eq!(v["autoinstall"]["storage"]["layout"]["match"]["path"], UNCHECKED);
+
+        // Run the check against a pretend computer.
+        let d = std::env::temp_dir().join(format!("fb-match-{}", std::process::id()));
+        let run = |disks: &[(&str, &str, u64)]| {
+            let _ = std::fs::remove_dir_all(&d);
+            for (path, model, bytes) in disks {
+                let real = d.join("devices").join(path);
+                std::fs::create_dir_all(real.join("device")).unwrap();
+                std::fs::write(real.join("size"), (bytes / 512).to_string()).unwrap();
+                std::fs::write(real.join("device/model"), model).unwrap();
+                std::fs::create_dir_all(d.join("block")).unwrap();
+                std::os::unix::fs::symlink(&real, d.join("block").join(real.file_name().unwrap())).unwrap();
+            }
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("cfg"), UNCHECKED).unwrap();
+            let ok = Command::new("sh").args(["-c", &disk_check_script(&m)]).env("SYS", &d).env("CFG", d.join("cfg")).output().unwrap().status.success();
+            (ok, std::fs::read_to_string(d.join("cfg")).unwrap())
+        };
+        let right = ("pci0/block/nvme0n1", "Samsung SSD 980 500GB", 500_107_862_016);
+        assert_eq!(run(&[right, ("pci0/block/sda", "WDC", 2_000_398_934_016)]), (true, "/dev/nvme0n1".into()));
+        assert_eq!(run(&[("pci0/block/sda", "Samsung SSD 870", 1_000_204_886_016)]), (false, UNCHECKED.into()), "wrong size");
+        assert_eq!(run(&[("pci0/block/sda", "Crucial", 500_107_862_016)]), (false, UNCHECKED.into()), "wrong model");
+        assert_eq!(run(&[right, ("pci0/block/sda", "Samsung SSD 870", 500_107_862_016)]), (false, UNCHECKED.into()), "two match");
+        assert_eq!(run(&[("pci0/usb1/block/sda", "Samsung SSD T7", 500_107_862_016)]), (false, UNCHECKED.into()), "a USB drive is never the target");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

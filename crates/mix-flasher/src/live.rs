@@ -4,18 +4,25 @@
 //! comes from fb-core's renderer, the same one the Raspberry Pi hub uses.
 
 use adw::prelude::*;
-use fb_core::render::{draw, Canvas, PersonView};
+use fb_core::render::Canvas;
 use fb_core::tomography::Detail;
-use fb_core::room::{self, Item, Kind, Node, Preset, Room, View, V3};
+use fb_core::room::{self, Item, Kind, Node, Preset, View, V3};
 use fb_core::ruview::{sender_allowed, UDP_PORT};
 use fb_core::learn::{self, Learner};
+use fb_core::spaces::{self, Store};
+use std::collections::BTreeMap;
+use fb_core::lan::{self, LanDevice};
+use fb_core::locate::DeviceKind;
 use fb_core::sensing::{demo_packets, Hub};
 use gtk::{cairo, gdk, glib};
 use std::cell::RefCell;
 use std::net::UdpSocket;
-use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[path = "live_spaces.rs"]
+mod live_spaces;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sel {
@@ -24,12 +31,24 @@ enum Sel {
     Node(usize),
 }
 
+/// The window's state. It dereferences to the space being looked at, so `room`, `hub`,
+/// `learner` and the rest mean that space's.
 struct State {
-    room: Room,
+    spaces: Vec<live_spaces::Open>,
+    cur: usize,
+    /// None if the saved spaces couldn't be opened: nothing is written then.
+    store: Option<Store>,
+    /// Checks every packet (address pinning) before it goes to a space's hub.
+    gate: Hub,
+    /// Sensors on no plan: the space they were first heard in.
+    heard_in: BTreeMap<u8, String>,
+    /// Showing every space side by side.
+    home: bool,
+    /// A click on the plan adds a tree.
+    planting: bool,
     view: View,
     /// The last orbit view, to return to from plan or walk.
     orbit: View,
-    hub: Hub,
     demo: bool,
     socket: Option<UdpSocket>,
     socket_note: String,
@@ -38,61 +57,24 @@ struct State {
     drag_from_pos: (f32, f32),
     start: Instant,
     size: (f32, f32),
-    /// Who was drawn last frame, for the sidebar.
-    people: Vec<PersonView>,
-    /// What's been learned about the space from people using it.
-    learner: Learner,
     last_learn: f64,
     last_save: f64,
     /// Build the room from what's learned (size and furniture) without asking.
     auto_build: bool,
-    /// Guessed items taken off by hand: not added again.
-    dismissed: Vec<Item>,
-    /// Which tracked person is you, and where you were last seen.
-    me: Option<u32>,
-    me_at: Option<room::Estimate>,
-    /// True while the "That's me" list is being refilled, so that doesn't count as a pick.
+    /// True while widgets are being refilled, so that doesn't count as a pick.
     syncing: bool,
 }
 
-fn room_file() -> PathBuf {
-    fb_core::install::Dirs::data().join("room.txt")
-}
-
-fn load_room() -> Room {
-    std::fs::read_to_string(room_file()).map(|t| Room::from_text(&t)).unwrap_or_else(|_| {
-        // No made-up furniture: the room is learned from how it's used (see learn.rs).
-        let mut r = Room { width: 6.0, depth: 5.0, ..Room::default() };
-        for (id, x, z, h) in [(1u8, 0.15, 0.15, 45.0), (2, 5.85, 0.15, 315.0), (3, 0.15, 4.85, 135.0)] {
-            r.nodes.push(Node { id, pos: V3::new(x, 1.0, z), heading: h });
-        }
-        r
-    })
-}
-
-fn learned_file() -> PathBuf {
-    room_file().with_file_name("learned.txt")
-}
-
-fn save_text(path: &std::path::Path, text: &str) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+impl std::ops::Deref for State {
+    type Target = live_spaces::Open;
+    fn deref(&self) -> &Self::Target {
+        &self.spaces[self.cur]
     }
 }
 
-/// Saves by writing a new file and renaming it over the old one, so a crash never leaves half a file.
-fn save_room(r: &Room) {
-    let path = room_file();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, r.to_text()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.spaces[self.cur]
     }
 }
 
@@ -113,19 +95,26 @@ impl State {
 
     fn poll(&mut self) {
         let now = self.now();
-        if let Some(s) = &self.socket {
+        if let Some(s) = self.socket.take() {
             let mut buf = [0u8; 4096];
             for _ in 0..2000 {
                 match s.recv_from(&mut buf) {
-                    Ok((n, from)) if sender_allowed(from.ip()) => self.hub.ingest_from(&buf[..n], now, from.ip()),
+                    Ok((n, from)) if sender_allowed(from.ip()) => {
+                        if let Some(id) = self.gate.accept(&buf[..n], now, from.ip()) {
+                            self.route(id, &buf[..n], now);
+                        }
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }
             }
+            self.socket = Some(s);
         }
         if self.demo {
-            for p in demo_packets(&self.room, now) {
-                self.hub.ingest(&p, now, "demo");
+            for o in &mut self.spaces {
+                for p in demo_packets(&o.room, now) {
+                    o.hub.ingest(&p, now, "demo");
+                }
             }
         }
     }
@@ -133,33 +122,36 @@ impl State {
     fn render(&mut self, w: i32, h: i32) -> Canvas {
         let (wu, hu) = (usize::try_from(w.max(1)).unwrap_or(1), usize::try_from(h.max(1)).unwrap_or(1));
         let now = self.now();
-        let mut live = self.hub.live(&self.room, now);
-        self.people.clone_from(&live.people);
-        if self.demo {
-            live.banner = Some("DEMO (pretend sensors)".into());
-        } else {
-            self.learn(now);
-        }
-        // If your label disappears (the tracker lost you for a moment), stay with whoever is now
-        // closest to where you were.
-        if let Some(id) = self.me {
-            if let Some(p) = live.people.iter().find(|p| p.id == id) {
-                self.me_at = Some(p.at);
-            } else if let Some(last) = self.me_at {
-                if let Some(p) = live.people.iter().filter(|p| (p.at.x - last.x).hypot(p.at.z - last.z) < 2.5).min_by(|a, b| (a.at.x - last.x).hypot(a.at.z - last.z).total_cmp(&(b.at.x - last.x).hypot(b.at.z - last.z))) {
-                    self.me = Some(p.id);
-                    self.me_at = Some(p.at);
+        let mut lives = Vec::with_capacity(self.spaces.len());
+        for o in &mut self.spaces {
+            let mut live = o.hub.live(&o.room, now);
+            o.people.clone_from(&live.people);
+            // If your label disappears (the tracker lost you for a moment), stay with whoever is
+            // now closest to where you were.
+            if let Some(id) = o.me {
+                if let Some(p) = live.people.iter().find(|p| p.id == id) {
+                    o.me_at = Some(p.at);
+                } else if let Some(last) = o.me_at {
+                    if let Some(p) = live.people.iter().filter(|p| (p.at.x - last.x).hypot(p.at.z - last.z) < 2.5).min_by(|a, b| (a.at.x - last.x).hypot(a.at.z - last.z).total_cmp(&(b.at.x - last.x).hypot(b.at.z - last.z))) {
+                        o.me = Some(p.id);
+                        o.me_at = Some(p.at);
+                    }
                 }
             }
+            live.me = o.me;
+            live.places.clone_from(&o.places);
+            live.worn.clone_from(&o.worn);
+            lives.push(live);
         }
-        live.me = self.me;
+        if !self.demo {
+            self.learn(now);
+        }
         let mut cv = Canvas::new(wu, hu);
-        #[allow(clippy::cast_possible_truncation)]
-        draw(&mut cv, &self.room, self.view, &live, now as f32);
+        self.draw_picture(&mut cv, lives, now);
         cv
     }
 
-    /// Feeds what's sensed to the learner; now and then builds the room from it.
+    /// Feeds what's sensed to each space's learner; now and then builds the rooms from it.
     fn learn(&mut self, now: f64) {
         #[allow(clippy::cast_possible_truncation)]
         let dt = (now - self.last_learn) as f32;
@@ -167,22 +159,36 @@ impl State {
             return;
         }
         self.last_learn = now;
-        let seen: Vec<(u32, room::Estimate, f32)> = self.people.iter().map(|p| (p.id, p.at, p.breathing_bpm)).collect();
-        self.learner.observe(&seen, now, dt);
+        for o in &mut self.spaces {
+            let seen: Vec<(u32, room::Estimate, f32)> = o.people.iter().map(|p| (p.id, p.at, p.breathing_bpm)).collect();
+            o.learner.observe(&seen, now, dt);
+            if !seen.is_empty() {
+                o.summarise();
+            }
+        }
         if now - self.last_save >= 60.0 {
             self.last_save = now;
-            save_text(&learned_file(), &self.learner.to_text());
+            self.save_learned();
             if self.auto_build {
-                self.build_from_learned(0.6);
+                let cur = self.cur;
+                for i in 0..self.spaces.len() {
+                    self.cur = i;
+                    self.build_from_learned(0.6);
+                }
+                self.cur = cur;
             }
         }
     }
 
     /// Room size and the surer furniture guesses, from what's been learned.
     fn build_from_learned(&mut self, min_sure: f32) -> usize {
+        // Outdoors there are no walls or furniture to work out.
+        if self.room.outdoor {
+            return 0;
+        }
         let sensors: Vec<(f32, f32)> = self.room.nodes.iter().map(|n| (n.pos.x, n.pos.z)).collect();
         if let Some((w, d)) = self.learner.room_size(&sensors) {
-            if !self.room.outdoor && ((w - self.room.width).abs() > 0.2 || (d - self.room.depth).abs() > 0.2) {
+            if (w - self.room.width).abs() > 0.2 || (d - self.room.depth).abs() > 0.2 {
                 self.room.width = w;
                 self.room.depth = d;
                 self.room.tidy();
@@ -200,13 +206,17 @@ impl State {
             }
         }
         if added > 0 {
-            save_room(&self.room);
+            self.save_room();
         }
         added
     }
 
     fn learning_text(&self) -> String {
         let hours = self.learner.seconds / 3600.0;
+        if self.room.outdoor {
+            let n = self.places.len();
+            return format!("Learned from {hours:.1} h of sensing, {} stops.\n{n} {} where people keep stopping.\n{OUTDOOR_TEXT}", self.learner.stops.len(), if n == 1 { "place" } else { "places" });
+        }
         let sensors: Vec<(f32, f32)> = self.room.nodes.iter().map(|n| (n.pos.x, n.pos.z)).collect();
         let mut s = format!("Learned from {hours:.1} h of sensing, {} stops.\n", self.learner.stops.len());
         match self.learner.room_size(&sensors) {
@@ -226,25 +236,35 @@ impl State {
     fn sidebar_text(&mut self) -> String {
         let now = self.now();
         let mut s = String::new();
-        if let Some(st) = self.hub.search_status(now) {
+        let many = self.spaces.len() > 1;
+        let searches: Vec<_> = self.spaces.iter_mut().filter_map(|o| o.hub.search_status(now).map(|st| (o.name.clone(), st))).collect();
+        if let Some((_, st)) = searches.first() {
             if st.remaining > 0.0 {
                 s.push_str(&format!("SEARCHING: everyone step back from the sensors and keep still. Listening {:.0} s more...\n", st.remaining));
             } else {
                 s.push_str("SEARCH RESULT (not a rescue device: call emergency services):\n");
             }
-            for f in &st.findings {
-                let b = f.breathing.map_or(String::new(), |r| format!(" breathing ~{:.0}/min", r.per_min));
-                s.push_str(&format!("  N{} {}{b}: {}\n", f.node, f.check.label(), f.reason));
+            for (name, st) in &searches {
+                if many && !st.findings.is_empty() {
+                    s.push_str(&format!(" {name}:\n"));
+                }
+                for f in &st.findings {
+                    let b = f.breathing.map_or(String::new(), |r| format!(" breathing ~{:.0}/min", r.per_min));
+                    s.push_str(&format!("  N{} {}{b}: {}\n", f.node, f.check.label(), f.reason));
+                }
             }
             s.push('\n');
         }
-        if self.hub.nodes.is_empty() {
+        if self.spaces.iter().all(|o| o.hub.nodes.is_empty()) {
             s.push_str("No sensors heard yet.\n");
         }
-        for (id, n) in &self.hub.nodes {
-            let age = now - n.last_seen;
-            let state = if age <= fb_core::sensing::LIVE_SECS { format!("{:.0}/s", n.rate) } else { format!("silent {age:.0} s") };
-            s.push_str(&format!("N{id}  {}  {state}  {} dBm  motion {:.0}%\n", n.via, n.rssi, n.motion * 100.0));
+        for o in &self.spaces {
+            for (id, n) in &o.hub.nodes {
+                let age = now - n.last_seen;
+                let state = if age <= fb_core::sensing::LIVE_SECS { format!("{:.0}/s", n.rate) } else { format!("silent {age:.0} s") };
+                let place = if many { format!("  [{}]", o.name) } else { String::new() };
+                s.push_str(&format!("N{id}  {}  {state}  {} dBm  motion {:.0}%{place}\n", n.via, n.rssi, n.motion * 100.0));
+            }
         }
         if !self.people.is_empty() {
             s.push_str(&format!("\n{} {} here (estimates, not medical):\n", self.people.len(), if self.people.len() == 1 { "person" } else { "people" }));
@@ -261,15 +281,24 @@ impl State {
                 s.push_str("  Pick which one is you under \"That's me\" to see how far away each person is.\n");
             }
         }
+        for o in self.spaces.iter().enumerate().filter(|(i, o)| *i != self.cur && !o.people.is_empty()).map(|(_, o)| o) {
+            s.push_str(&format!("\nIn {}: {} {}\n", o.name, o.people.len(), if o.people.len() == 1 { "person" } else { "people" }));
+            for p in &o.people {
+                s.push_str(&format!("  {}\n", p.label()));
+            }
+        }
         if !self.room.items.iter().any(|i| i.kind == Kind::Router) {
             s.push_str("\nTip: add your WiFi router to the plan where it really is. Then positions come from the radio paths (router to each sensor) and get much better.\n");
         }
-        let alerts: Vec<String> = self.hub.alerts.iter().map(|a| a.1.clone()).collect();
+        let mut alerts: Vec<String> = self.gate.alerts.iter().filter(|a| now - a.0 < 30.0).map(|a| a.1.clone()).collect();
+        for o in &self.spaces {
+            alerts.extend(o.hub.alerts.iter().map(|a| if many { format!("{}: {}", o.name, a.1) } else { a.1.clone() }));
+        }
         for a in alerts {
             s.push_str(&format!("\u{26a0} {a}\n"));
         }
-        if self.hub.bad_packets > 0 {
-            s.push_str(&format!("\n{} damaged or unknown packets ignored\n", self.hub.bad_packets));
+        if self.gate.bad_packets > 0 {
+            s.push_str(&format!("\n{} damaged or unknown packets ignored\n", self.gate.bad_packets));
         }
         s.push('\n');
         s.push_str(&self.socket_note);
@@ -277,6 +306,12 @@ impl State {
     }
 
     fn selection_text(&self) -> String {
+        if self.home {
+            return "Whole home view: switch it off to move or add things.".into();
+        }
+        if self.planting {
+            return "Click on the flat plan where a tree really is.".into();
+        }
         match self.sel {
             Sel::None => "Plan view: drag furniture and sensors to where they really are.".into(),
             Sel::Item(i) => self.room.items.get(i).map_or(String::new(), |it| format!("Selected: {} ({:.1} \u{d7} {:.1} m)", it.kind.name(), it.w, it.d)),
@@ -284,6 +319,8 @@ impl State {
         }
     }
 }
+
+const OUTDOOR_TEXT: &str = "Trees you add are drawn; sensing only finds people and where they move.";
 
 /// What the privacy notice says. Shown before the Live view opens and from its "Privacy" button.
 pub const PRIVACY_TITLE: &str = "Before you use the Live view";
@@ -342,6 +379,43 @@ pub fn privacy_notice(parent: &gtk::Window, then: Option<Box<dyn Fn()>>) {
     dialog.present(Some(parent));
 }
 
+const PI_SCREEN_TEXT: &str = "\
+There are two ways.
+
+A. Run it on the Pi
+
+For a Raspberry Pi 3 with a 3.5 inch 480\u{d7}320 SPI touch screen. It works without this computer. \
+The files are in the Mix Flasher source folder:
+    packaging/pi-hub/README.md (every step in full)
+    packaging/pi-hub/mix-flasher-hub.service
+    packaging/pi-hub/mix-flasher-hub.conf
+
+1. Turn on the screen. Add to /boot/firmware/config.txt on the Pi, then restart it:
+    dtparam=spi=on
+    dtoverlay=piscreen,drm,speed=24000000,rotate=90
+2. On the Pi, in a copy of the source folder, build it (needs Rust from rustup.rs):
+    cargo build --release --locked -p mix-flasher-hub
+3. Install the program, its user and its service, as the README shows.
+4. Set your sensors to send to the Pi's address, port 5005. They then show there, not here.
+
+B. Keep using this computer
+
+Nothing to set up: leave the sensors sending here and keep this window open.
+
+The same rules apply on either: only your own space, with everyone's agreement. Never use it to \
+watch or check up on anyone.";
+
+/// How to have the Live view on a Raspberry Pi's small screen. Only explains: nothing is sent or
+/// installed from here.
+fn pi_screen_dialog(parent: &gtk::Window) {
+    let text = gtk::Label::builder().label(PI_SCREEN_TEXT).wrap(true).xalign(0.0).max_width_chars(70).selectable(true).build();
+    let scroller = gtk::ScrolledWindow::builder().child(&text).min_content_height(320).max_content_height(460).propagate_natural_height(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let dialog = adw::AlertDialog::builder().heading("Show this on a Raspberry Pi screen").extra_child(&scroller).build();
+    dialog.add_response("close", "Close");
+    dialog.set_close_response("close");
+    dialog.present(Some(parent));
+}
+
 /// Opens the Live view, after the privacy notice (every time).
 pub fn open(parent: &impl IsA<gtk::Window>) {
     let parent: gtk::Window = parent.clone().upcast();
@@ -351,29 +425,29 @@ pub fn open(parent: &impl IsA<gtk::Window>) {
 
 fn open_window(parent: &gtk::Window) {
     let (socket, socket_note) = open_socket();
-    let room = load_room();
-    let orbit = room::preset(&room, Preset::Corner);
+    let (store, open_spaces, cur, space_note) = live_spaces::load();
+    let orbit = room::preset(&open_spaces[cur].room, Preset::Corner);
     let st = Rc::new(RefCell::new(State {
-        room,
+        spaces: open_spaces,
+        cur,
+        store,
+        gate: Hub::default(),
+        heard_in: BTreeMap::new(),
+        home: false,
+        planting: false,
         view: orbit,
         orbit,
-        hub: Hub::default(),
         demo: false,
         socket,
-        socket_note,
+        socket_note: socket_note + &space_note,
         sel: Sel::None,
         drag_from_view: orbit,
         drag_from_pos: (0.0, 0.0),
         start: Instant::now(),
         size: (800.0, 600.0),
-        people: Vec::new(),
-        learner: std::fs::read_to_string(learned_file()).map(|t| Learner::from_text(&t)).unwrap_or_default(),
         last_learn: 0.0,
         last_save: 0.0,
         auto_build: true,
-        dismissed: Vec::new(),
-        me: None,
-        me_at: None,
         syncing: false,
     }));
 
@@ -453,7 +527,7 @@ fn open_window(parent: &gtk::Window) {
         let (st, sv) = (st.clone(), set_view.clone());
         b_walk.connect_toggled(move |b| {
             if b.is_active() {
-                let v = room::walk_start(&st.borrow().room);
+                let v = st.borrow().walk_from_here();
                 sv(v);
             }
         });
@@ -465,7 +539,7 @@ fn open_window(parent: &gtk::Window) {
         let b = gtk::Button::with_label(p.label());
         let (st, sv, b3) = (st.clone(), set_view.clone(), b_3d.clone());
         b.connect_clicked(move |_| {
-            let v = room::preset(&st.borrow().room, p);
+            let v = room::preset(&st.borrow().view_room(), p);
             st.borrow_mut().orbit = v;
             if b3.is_active() {
                 sv(v);
@@ -495,7 +569,7 @@ fn open_window(parent: &gtk::Window) {
         move || {
             let mut s = st.borrow_mut();
             s.room.tidy();
-            save_room(&s.room);
+            s.save_room();
             sel_label.set_text(&s.selection_text());
             drop(s);
             area.queue_draw();
@@ -504,13 +578,25 @@ fn open_window(parent: &gtk::Window) {
     {
         let (st, ae) = (st.clone(), after_edit.clone());
         outdoor.connect_active_notify(move |sw| {
-            st.borrow_mut().room.outdoor = sw.is_active();
+            let mut s = st.borrow_mut();
+            if s.syncing || s.room.outdoor == sw.is_active() {
+                return;
+            }
+            s.room.outdoor = sw.is_active();
+            // Trees need headroom; a room goes back to an ordinary ceiling.
+            s.room.height = if s.room.outdoor { 12.0 } else { 2.5 };
+            s.planting = false;
+            s.summarise();
+            drop(s);
             ae();
         });
     }
     {
         let (st, ae) = (st.clone(), after_edit.clone());
         w_spin.connect_value_changed(move |sp| {
+            if st.borrow().syncing {
+                return;
+            }
             #[allow(clippy::cast_possible_truncation)]
             {
                 st.borrow_mut().room.width = sp.value() as f32;
@@ -521,6 +607,9 @@ fn open_window(parent: &gtk::Window) {
     {
         let (st, ae) = (st.clone(), after_edit.clone());
         d_spin.connect_value_changed(move |sp| {
+            if st.borrow().syncing {
+                return;
+            }
             #[allow(clippy::cast_possible_truncation)]
             {
                 st.borrow_mut().room.depth = sp.value() as f32;
@@ -586,7 +675,7 @@ fn open_window(parent: &gtk::Window) {
         let (st, ae) = (st.clone(), after_edit.clone());
         add_node.connect_clicked(move |_| {
             let mut s = st.borrow_mut();
-            let id = (1..=u8::MAX).find(|id| !s.room.nodes.iter().any(|n| n.id == *id)).unwrap_or(1);
+            let id = spaces::free_sensor_id(&s.spaces.iter().map(|o| &o.room).collect::<Vec<_>>());
             let (x, z) = (s.room.width / 2.0, s.room.depth / 2.0);
             s.room.nodes.push(Node { id, pos: V3::new(x, 1.0, z), heading: 0.0 });
             s.sel = Sel::Node(s.room.nodes.len() - 1);
@@ -602,7 +691,9 @@ fn open_window(parent: &gtk::Window) {
             let mut s = st.borrow_mut();
             s.demo = sw.is_active();
             if !s.demo {
-                s.hub.nodes.retain(|_, n| n.via != "demo");
+                for o in &mut s.spaces {
+                    o.hub.nodes.retain(|_, n| n.via != "demo");
+                }
             }
         });
     }
@@ -611,7 +702,8 @@ fn open_window(parent: &gtk::Window) {
     {
         let st = st.clone();
         steady.connect_active_notify(move |sw| {
-            st.borrow_mut().hub.detail = if sw.is_active() { Detail::Steady } else { Detail::Full };
+            let detail = if sw.is_active() { Detail::Steady } else { Detail::Full };
+            st.borrow_mut().spaces.iter_mut().for_each(|o| o.hub.detail = detail);
         });
     }
     let search = gtk::ToggleButton::with_label("Search for people (rescue)");
@@ -621,10 +713,10 @@ fn open_window(parent: &gtk::Window) {
             let mut s = st.borrow_mut();
             let now = s.now();
             if b.is_active() {
-                s.hub.start_search(now);
+                s.spaces.iter_mut().for_each(|o| o.hub.start_search(now));
                 b.set_label("Stop search");
             } else {
-                s.hub.stop_search();
+                s.spaces.iter_mut().for_each(|o| o.hub.stop_search());
                 b.set_label("Search for people (rescue)");
             }
         });
@@ -644,6 +736,28 @@ fn open_window(parent: &gtk::Window) {
     tools2.append(&delete);
     tools2.append(&add_node);
 
+    let add_sensor = gtk::Button::with_label("Set up a sensor board\u{2026}");
+    add_sensor.set_tooltip_text(Some("Put RuView on an ESP32-S3, C6 or C5 and point it at this computer"));
+    {
+        let side = side.clone();
+        add_sensor.connect_clicked(move |_| {
+            if let Some(w) = side.root().and_downcast::<gtk::Window>() {
+                crate::sensor_setup::open(&w);
+            }
+        });
+    }
+    side.append(&add_sensor);
+    let wall = gtk::Button::with_label("Wall wire scan\u{2026}");
+    wall.set_tooltip_text(Some("Find live mains cables in a wall with the Wall wire finder board (a hint only)"));
+    {
+        let side = side.clone();
+        wall.connect_clicked(move |_| {
+            if let Some(w) = side.root().and_downcast::<gtk::Window>() {
+                crate::wallscan_page::open(&w);
+            }
+        });
+    }
+    side.append(&wall);
     let privacy = gtk::Button::with_label("Privacy and the law");
     privacy.add_css_class("flat");
     {
@@ -655,6 +769,23 @@ fn open_window(parent: &gtk::Window) {
         });
     }
     side.append(&privacy);
+    let pi = gtk::Button::with_label("Show this on a Raspberry Pi screen");
+    {
+        let side = side.clone();
+        pi.connect_clicked(move |_| {
+            if let Some(w) = side.root().and_downcast::<gtk::Window>() {
+                pi_screen_dialog(&w);
+            }
+        });
+    }
+    side.append(&pi);
+    let redraw: Rc<dyn Fn()> = {
+        let area = area.clone();
+        Rc::new(move || area.queue_draw())
+    };
+    let (spaces_box, spaces_refresh) = live_spaces::section(&st, redraw);
+    side.append(&heading("Spaces"));
+    side.append(&spaces_box);
     side.append(&heading("View"));
     side.append(&modes);
     side.append(&dirs);
@@ -666,6 +797,25 @@ fn open_window(parent: &gtk::Window) {
     side.append(&tools);
     side.append(&tools2);
     side.append(&sel_label);
+    // Outdoors.
+    let tree = gtk::ToggleButton::with_label("Add a tree here");
+    let outdoor_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    outdoor_box.append(&tree);
+    outdoor_box.append(&gtk::Label::builder().label(OUTDOOR_TEXT).xalign(0.0).wrap(true).css_classes(["dim-label", "caption"]).build());
+    side.append(&outdoor_box);
+    {
+        let (st, plan, sel_label) = (st.clone(), b_plan.clone(), sel_label.clone());
+        tree.connect_toggled(move |b| {
+            if st.borrow().syncing {
+                return;
+            }
+            st.borrow_mut().planting = b.is_active();
+            if b.is_active() {
+                plan.set_active(true);
+            }
+            sel_label.set_text(&st.borrow().selection_text());
+        });
+    }
     // Learning the space.
     let learn_label = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["caption"]).build();
     let auto = gtk::Switch::builder().active(true).build();
@@ -687,14 +837,17 @@ fn open_window(parent: &gtk::Window) {
             ae();
         });
     }
-    let forget = gtk::Button::with_label("Forget what's learned");
+    let forget = gtk::Button::with_label("Forget what's learned in this space");
     {
         let st = st.clone();
         forget.connect_clicked(move |_| {
             let mut s = st.borrow_mut();
             s.learner = Learner::default();
             s.dismissed.clear();
-            let _ = std::fs::remove_file(learned_file());
+            s.summarise();
+            if let Some(store) = &s.store {
+                let _ = store.forget_learned(&s.name);
+            }
         });
     }
     let me_pick = gtk::DropDown::from_strings(&["Not set"]);
@@ -725,6 +878,8 @@ fn open_window(parent: &gtk::Window) {
     side.append(&gtk::Label::builder()
         .label("Figures are animated from motion and breathing levels; they aren't camera images or tracked poses. Positions are rough (about a metre with 3 sensors, better with more). Two people breathing at the same speed near one sensor look like one. Search never proves nobody is there.")
         .xalign(0.0).wrap(true).css_classes(["dim-label", "caption"]).build());
+    side.append(&heading("Devices on your network"));
+    side.append(&network_section());
     sel_label.set_text(&st.borrow().selection_text());
 
     let scroller = gtk::ScrolledWindow::builder().child(&side).hscrollbar_policy(gtk::PolicyType::Never).build();
@@ -741,10 +896,14 @@ fn open_window(parent: &gtk::Window) {
         drag.connect_drag_begin(move |_, x, y| {
             let mut s = st.borrow_mut();
             s.drag_from_view = s.view;
-            if s.view == View::Plan {
+            if s.view == View::Plan && !s.home {
                 let cam = room::camera(&s.room, View::Plan, s.size.0, s.size.1);
                 #[allow(clippy::cast_possible_truncation)]
                 if let Some((fx, fz)) = cam.plan_to_floor(x as f32, y as f32) {
+                    if live_spaces::plant(&mut s, fx, fz) {
+                        s.drag_from_pos = (fx, fz);
+                        return;
+                    }
                     let near_node = s.room.nodes.iter().position(|n| (n.pos.x - fx).hypot(n.pos.z - fz) < 0.35);
                     s.sel = match (near_node, s.room.item_at(fx, fz)) {
                         (Some(i), _) => Sel::Node(i),
@@ -770,7 +929,7 @@ fn open_window(parent: &gtk::Window) {
             match s.drag_from_view {
                 View::Plan => {
                     let scale = room::camera(&s.room, View::Plan, s.size.0, s.size.1).scale;
-                    let (nx, nz) = (s.drag_from_pos.0 + dx / scale, s.drag_from_pos.1 - dy / scale);
+                    let (nx, nz) = (s.drag_from_pos.0 + dx / scale, s.drag_from_pos.1 + dy / scale);
                     match s.sel {
                         Sel::Item(i) => {
                             if let Some(it) = s.room.items.get_mut(i) {
@@ -803,7 +962,7 @@ fn open_window(parent: &gtk::Window) {
         drag.connect_drag_end(move |_, _, _| {
             let s = st.borrow();
             if s.drag_from_view == View::Plan && s.sel != Sel::None {
-                save_room(&s.room);
+                s.save_room();
             }
         });
     }
@@ -836,12 +995,11 @@ fn open_window(parent: &gtk::Window) {
             let step = 0.15;
             let k = key.to_lower();
             let v = s.view;
-            let room = s.room.clone();
             s.view = match k {
-                gdk::Key::w | gdk::Key::Up => v.step(&room, step, 0.0),
-                gdk::Key::s | gdk::Key::Down => v.step(&room, -step, 0.0),
-                gdk::Key::a => v.step(&room, 0.0, -step),
-                gdk::Key::d => v.step(&room, 0.0, step),
+                gdk::Key::w | gdk::Key::Up => s.walk(v, step, 0.0),
+                gdk::Key::s | gdk::Key::Down => s.walk(v, -step, 0.0),
+                gdk::Key::a => s.walk(v, 0.0, -step),
+                gdk::Key::d => s.walk(v, 0.0, step),
                 gdk::Key::Left | gdk::Key::q => v.turn(-0.08, 0.0),
                 gdk::Key::Right | gdk::Key::e => v.turn(0.08, 0.0),
                 _ => return glib::Propagation::Proceed,
@@ -874,7 +1032,11 @@ fn open_window(parent: &gtk::Window) {
         let (st, info, me_pick, learn_label) = (st.clone(), info.clone(), me_pick.clone(), learn_label.clone());
         let last_text = std::cell::Cell::new(Instant::now());
         let learn_tick = std::cell::Cell::new(Instant::now() - Duration::from_secs(10));
+        let sync = space_widgets(&st, &build_now, &outdoor, &w_spin, &d_spin, &outdoor_box, &tree, &sel_label, &learn_label);
+        sync();
         area.add_tick_callback(move |area, _clock| {
+            spaces_refresh();
+            sync();
             st.borrow_mut().poll();
             area.queue_draw();
             if last_text.get().elapsed() >= Duration::from_millis(250) {
@@ -908,15 +1070,138 @@ fn open_window(parent: &gtk::Window) {
         let st = st.clone();
         win.connect_close_request(move |_| {
             let mut s = st.borrow_mut();
-            save_room(&s.room);
-            s.learner.finish();
-            save_text(&learned_file(), &s.learner.to_text());
+            s.save_room();
+            s.spaces.iter_mut().for_each(|o| o.learner.finish());
+            s.save_learned();
             s.socket = None; // frees the port for the next window or the Pi hub
             glib::Propagation::Proceed
         });
     }
     win.present();
     area.grab_focus();
+}
+
+/// Keeps the room tools showing the current space (it changes from the dropdown, or by walking
+/// through a doorway). Returns the function to call.
+#[allow(clippy::too_many_arguments)]
+fn space_widgets(st: &Rc<RefCell<State>>, build: &gtk::Button, outdoor: &gtk::Switch, w: &gtk::SpinButton, d: &gtk::SpinButton, outdoor_box: &gtk::Box, tree: &gtk::ToggleButton, sel: &gtk::Label, learned: &gtk::Label) -> impl Fn() + 'static {
+    let (st, build, outdoor, w, d) = (st.clone(), build.clone(), outdoor.clone(), w.clone(), d.clone());
+    let (outdoor_box, tree, sel, learned) = (outdoor_box.clone(), tree.clone(), sel.clone(), learned.clone());
+    let shown = RefCell::new(None);
+    move || {
+        let now = {
+            let s = st.borrow();
+            (s.name.clone(), s.room.outdoor, s.home, s.planting, s.room.width, s.room.depth)
+        };
+        if shown.borrow().as_ref() == Some(&now) {
+            return;
+        }
+        st.borrow_mut().syncing = true;
+        let (_, is_outdoor, home, planting, width, depth) = now.clone();
+        outdoor.set_active(is_outdoor);
+        w.set_value(f64::from(width));
+        d.set_value(f64::from(depth));
+        outdoor_box.set_visible(is_outdoor && !home);
+        // Outdoors there are no walls or furniture to build.
+        build.set_visible(!is_outdoor);
+        tree.set_active(planting);
+        st.borrow_mut().syncing = false;
+        sel.set_text(&st.borrow().selection_text());
+        learned.set_text(&st.borrow().learning_text());
+        *shown.borrow_mut() = Some(now);
+    }
+}
+
+const NETWORK_TEXT: &str = "Found from this computer's own network table; nothing is scanned or sent \
+outside your home network (names may be asked of your router). Only use this on your own network. \
+A device appears once this computer has exchanged something with it, so the list can be incomplete. \
+Nothing here is saved.";
+
+const CAMERA_TEXT: &str = "Kinds are guesses from the name and maker. \"Possible camera\" is never \
+certain, and a camera can be missed or listed as something else. Cameras (wired ones too) are only \
+found if they're on the same network as this computer. The sensors don't measure signal strength for \
+these devices, so they aren't placed in the room.";
+
+fn kind_icon(k: DeviceKind) -> &'static str {
+    match k {
+        DeviceKind::Phone | DeviceKind::Tablet | DeviceKind::Watch => "phone-symbolic",
+        DeviceKind::Computer => "computer-symbolic",
+        DeviceKind::Tv => "video-display-symbolic",
+        DeviceKind::Speaker => "audio-speakers-symbolic",
+        DeviceKind::Printer => "printer-symbolic",
+        DeviceKind::Camera => "camera-video-symbolic",
+        DeviceKind::GameConsole => "input-gaming-symbolic",
+        DeviceKind::Router => "network-wireless-symbolic",
+        DeviceKind::SmartHome | DeviceKind::Sensor => "network-wired-symbolic",
+        DeviceKind::Unknown => "dialog-question-symbolic",
+    }
+}
+
+fn device_row(d: &LanDevice) -> adw::ActionRow {
+    // Names come from the network, so they're never read as markup.
+    let row = adw::ActionRow::builder()
+        .use_markup(false)
+        .title(d.title())
+        .subtitle(format!("{}\n{} \u{b7} not placed", d.guess.kind.label(), d.ip))
+        .title_lines(2)
+        .subtitle_lines(0)
+        .build();
+    row.add_prefix(&gtk::Image::from_icon_name(kind_icon(d.guess.kind)));
+    row.set_tooltip_text(Some(&format!("Guessed because: {}", d.guess.reason)));
+    row
+}
+
+/// The "Devices on your network" sidebar section. Looks only when Refresh is pressed.
+fn network_section() -> gtk::Box {
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let note = |t: &str| gtk::Label::builder().label(t).xalign(0.0).wrap(true).css_classes(["dim-label", "caption"]).build();
+    let refresh = gtk::Button::with_label("Refresh");
+    let status = gtk::Label::builder().label("Press Refresh to look.").xalign(0.0).wrap(true).css_classes(["caption"]).build();
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).visible(false).build();
+    section.append(&note(NETWORK_TEXT));
+    section.append(&refresh);
+    section.append(&status);
+    section.append(&list);
+    section.append(&note(CAMERA_TEXT));
+    refresh.connect_clicked(move |b| {
+        b.set_sensitive(false);
+        status.set_text("Looking...");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(lan::scan().map(|found| (found, fb_core::locate::system_oui().is_some())));
+        });
+        let (b, status, list) = (b.clone(), status.clone(), list.clone());
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Couldn't look: something went wrong.".to_string()),
+            };
+            list.remove_all();
+            match result {
+                Ok((found, has_makers)) => {
+                    for d in &found {
+                        list.append(&device_row(d));
+                    }
+                    list.set_visible(!found.is_empty());
+                    let count = match found.len() {
+                        0 => "No devices in the network table yet. Is this computer connected to your home network?".to_string(),
+                        1 => "1 device.".to_string(),
+                        n => format!("{n} devices."),
+                    };
+                    let note = if has_makers { "" } else { " No list of device makers is installed (the hwdata package), so kinds and possible cameras are much harder to tell." };
+                    status.set_text(&format!("{count}{note}"));
+                }
+                Err(e) => {
+                    list.set_visible(false);
+                    status.set_text(&e);
+                }
+            }
+            b.set_sensitive(true);
+            glib::ControlFlow::Break
+        });
+    });
+    section
 }
 
 /// Copies the canvas onto the screen.

@@ -15,10 +15,31 @@ computer as a drive, so nothing else on the Pi can be exposed by mistake.
   fb-helper type TEXT        type text (US keyboard layout)
   fb-helper mouse DX DY      move the mouse
   fb-helper click [left|right]
+  fb-helper have NAME SHA    YES if ~/fb-images/NAME is there with that SHA-256
+
+A "carries everything" helper can also hold one job and run it on its own, after a deliberate
+press of the button (or a code typed on a keyboard plugged into the Pi):
+
+  fb-helper job-load JSON    keep a job (only on a helper set up as "carries everything")
+  fb-helper job-cancel       throw the job away
+  fb-helper arm-wait         wait for the button or code, then run the job (run by systemd)
 """
-import json, os, pwd, stat, sys, time
+import hashlib, json, os, pwd, select, stat, struct, subprocess, sys, threading, time
 
 G = "/sys/kernel/config/usb_gadget/fbhelper"
+CONFIG = "/etc/fb-helper.json"  # written when the SD card is made: {"kind": ..., "usbnet": ...}
+JOB = "/var/lib/fb-helper/job.json"
+STATE = "/run/fb-helper.state"  # one line saying what the job is doing
+BUTTON_GPIO = 17  # header pin 11; the other side of the button goes to pin 9 (ground)
+HOLD_SECS = 3.0
+MAX_BOOTS = 10  # power-ups a waiting job survives, for a Pi whose clock stands still when off
+MAX_WRONG_CODES = 5
+# LED patterns: (on?, seconds), repeated.
+LED = {"checking": [(1, 0.5), (0, 0.5)],
+       "armed": [(1, 0.15), (0, 0.15), (1, 0.15), (0, 1.2)],
+       "running": [(1, 0.08), (0, 0.08)],
+       "done": [(1, 1.0)],
+       "refused": [(1, 1.5), (0, 0.3)]}
 KEYBOARD = bytes.fromhex("05010906a101050719e029e715002501750195088102950175088103950575010508190129059102950175039103950675081500256505071900296581 00c0".replace(" ", ""))
 MOUSE = bytes.fromhex("05010902a1010901a100050919012903150025019503750181029501750581030501093009310938158125 7f750895038106c0c0".replace(" ", ""))
 
@@ -127,10 +148,15 @@ def up():
         w(f"{d}/protocol", proto); w(f"{d}/subclass", "1"); w(f"{d}/report_length", length)
         with open(f"{d}/report_desc", "wb") as f:
             f.write(desc)
+    functions = ["hid.kbd", "hid.mouse", "mass_storage.drive"]
+    if config().get("usbnet"):
+        # A network adapter over the same USB cable, for loading the helper from your computer.
+        os.makedirs(f"{G}/functions/ncm.usb0", exist_ok=True)
+        functions.append("ncm.usb0")
     d = f"{G}/functions/mass_storage.drive"
     os.makedirs(d, exist_ok=True)
     w(f"{d}/stall", "1"); w(f"{d}/lun.0/removable", "1"); w(f"{d}/lun.0/ro", "1"); w(f"{d}/lun.0/cdrom", "0")
-    for fn in ("hid.kbd", "hid.mouse", "mass_storage.drive"):
+    for fn in functions:
         link = f"{G}/configs/c.1/{fn}"
         if not os.path.exists(link):
             os.symlink(f"{G}/functions/{fn}", link)
@@ -140,22 +166,361 @@ def up():
     w(f"{G}/UDC", udcs[0])
 
 
+def config():
+    try:
+        with open(CONFIG) as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def attach(name):
+    fd = open_image(name)
+    try:
+        lun = f"{G}/functions/mass_storage.drive/lun.0"
+        w(f"{lun}/forced_eject", "1") if os.path.exists(f"{lun}/forced_eject") else None
+        # The kernel opens the very file checked above, whatever happens to the name now.
+        w(f"{lun}/file", f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+
+
+def press(name, times, gap=0.15):
+    report = combo_report(name)
+    for _ in range(times):
+        try:
+            send(hid("kbd"), report)
+        except OSError:
+            pass  # the other computer is restarting; keep pressing
+        time.sleep(gap)
+
+
+def image_sha(name):
+    fd = open_image(name)
+    h = hashlib.sha256()
+    with os.fdopen(fd, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# ----- the job a "carries everything" helper keeps -----
+
+def is_sha(t):
+    return isinstance(t, str) and len(t) == 64 and all(c in "0123456789abcdef" for c in t)
+
+
+def check_job(job, now):
+    """Checks a new job from the computer. Raises ValueError; returns only the known fields."""
+    if not isinstance(job, dict) or job.get("version") != 1:
+        raise ValueError("that job was made by a different version of Mix Flasher")
+    out = {k: job.get(k) for k in ("version", "image", "sha256", "created", "expires", "method", "salt", "code_sha256", "boot_key")}
+    if not isinstance(out["image"], str) or not is_sha(out["sha256"]):
+        raise ValueError("the job doesn't name an image and its SHA-256")
+    if not all(type(out[k]) is int for k in ("created", "expires")):
+        raise ValueError("the job has no dates")
+    if not out["created"] < out["expires"] <= out["created"] + 31 * 86400 or now >= out["expires"]:
+        raise ValueError("the job's expiry date isn't right")
+    if out["method"] not in ("button", "code"):
+        raise ValueError("unknown way to start the job")
+    if out["method"] == "code" and not (is_sha(out["code_sha256"]) and isinstance(out["salt"], str)):
+        raise ValueError("the job has no start code")
+    combo_report(out["boot_key"])
+    out.update(used=False, boots=0, wrong=0)
+    return out
+
+
+def job_problem(job, now):
+    """Why a kept job must not run, or None."""
+    if job.get("used"):
+        return "This job has already been used once. Load it again from your computer."
+    if now >= job["expires"]:
+        return "This job has expired. Load it again from your computer."
+    if now < job["created"] - 3600:
+        return "The Pi's clock is earlier than the job, so its age can't be known. Load it again."
+    if job.get("boots", 0) > MAX_BOOTS:
+        return "This job waited through too many power-ups. Load it again from your computer."
+    if job.get("wrong", 0) >= MAX_WRONG_CODES:
+        return "Too many wrong codes. Load the job again from your computer."
+    return None
+
+
+def code_ok(job, typed):
+    return hashlib.sha256((job["salt"] + typed).encode()).hexdigest() == job["code_sha256"]
+
+
+class Hold:
+    """True once the button has been held for HOLD_SECS without a break. A button that is
+    already down at the start (stuck or shorted wires) must be let go first."""
+
+    def __init__(self):
+        self.seen_up = False
+        self.since = None
+
+    def update(self, pressed, now):
+        if not pressed:
+            self.seen_up, self.since = True, None
+        elif self.seen_up:
+            self.since = now if self.since is None else self.since
+            return now - self.since >= HOLD_SECS
+        return False
+
+
+# Linux key codes: the number row, the number pad, then Enter and Backspace.
+DIGITS = {**{2 + i: str((i + 1) % 10) for i in range(10)},
+          79: "1", 80: "2", 81: "3", 75: "4", 76: "5", 77: "6", 71: "7", 72: "8", 73: "9", 82: "0"}
+
+
+class CodeEntry:
+    """Collects typed digits; Enter hands them over."""
+
+    def __init__(self):
+        self.text = ""
+
+    def key(self, code):
+        if code in DIGITS:
+            self.text = (self.text + DIGITS[code])[:16]
+        elif code == 14:
+            self.text = self.text[:-1]
+        elif code in (28, 96):
+            typed, self.text = self.text, ""
+            return typed or None
+        return None
+
+
+def pin_is_low(pinctrl_output):
+    """`pinctrl get 17` says "17: ip    pu | lo // GPIO17 = input" when the button is down."""
+    return "| lo" in pinctrl_output
+
+
+def button_pressed():
+    out = subprocess.run(["pinctrl", "get", str(BUTTON_GPIO)], capture_output=True, text=True, check=True).stdout
+    return pin_is_low(out)
+
+
+def load_job():
+    try:
+        with open(JOB) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_job(job):
+    os.makedirs(os.path.dirname(JOB), mode=0o700, exist_ok=True)
+    tmp = JOB + ".new"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(job, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, JOB)
+    d = os.open(os.path.dirname(JOB), os.O_RDONLY)
+    os.fsync(d)
+    os.close(d)
+
+
+def say(text):
+    print(text, flush=True)
+    try:
+        w(STATE, text)
+    except OSError:
+        pass
+
+
+class Blinker:
+    """Blinks the Pi's own green LED in the background."""
+
+    def __init__(self):
+        self.pattern = LED["checking"]
+        self.led = next((p for p in ("/sys/class/leds/ACT", "/sys/class/leds/led0") if os.path.isdir(p)), None)
+        if self.led:
+            w(f"{self.led}/trigger", "none")
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            for on, secs in self.pattern:
+                try:
+                    w(f"{self.led}/brightness", "1" if on else "0")
+                except OSError:
+                    return
+                time.sleep(secs)
+
+    def show(self, name):
+        self.pattern = LED[name]
+
+
+def keyboards():
+    """Keyboards plugged into the Pi itself (the pretend one for the other computer isn't listed)."""
+    open_files = []
+    base = "/dev/input"
+    for n in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        if n.startswith("event"):
+            try:
+                open_files.append(os.open(f"{base}/{n}", os.O_RDONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+    return open_files
+
+
+def wait_for_start(job):
+    """Blocks until the person starts the job (True) or it may no longer run (False)."""
+    hold, entry = Hold(), CodeEntry()
+    size = struct.calcsize("llHHi")
+    while True:
+        problem = job_problem(job, time.time())
+        now = load_job()
+        if now is None or now.get("created") != job["created"]:
+            return False  # cancelled or replaced
+        if problem:
+            say(problem)
+            return False
+        if job["method"] == "button":
+            if hold.update(button_pressed(), time.monotonic()):
+                return True
+            time.sleep(0.1)
+            continue
+        files = keyboards()  # looked for again each round, so it can be plugged in late
+        end = time.monotonic() + 5
+        try:
+            while files and time.monotonic() < end:
+                for fd in select.select(files, [], [], 0.5)[0]:
+                    data = os.read(fd, size * 64)
+                    for i in range(0, len(data) - size + 1, size):
+                        _, _, kind, code, value = struct.unpack_from("llHHi", data, i)
+                        typed = entry.key(code) if kind == 1 and value == 1 else None
+                        if typed is None:
+                            continue
+                        if code_ok(job, typed):
+                            return True
+                        job["wrong"] = job.get("wrong", 0) + 1
+                        save_job(job)
+                        say("Wrong code.")
+                        end = 0
+        except OSError:
+            pass  # the keyboard was unplugged
+        finally:
+            for fd in files:
+                os.close(fd)
+        if not files:
+            time.sleep(1)
+
+
+def arm_wait():
+    job = load_job()
+    if job is None or config().get("kind") != "carries":
+        return
+    job["boots"] = job.get("boots", 0) + 1
+    save_job(job)
+    led = Blinker()
+    problem = job_problem(job, time.time())
+    if problem is None:
+        say("Checking the image on the Pi...")
+        try:
+            if image_sha(job["image"]) != job["sha256"]:
+                problem = "The image on the Pi has changed since it was loaded."
+        except (OSError, ValueError) as e:
+            problem = str(e)
+    if problem is None:
+        led.show("armed")
+        how = "hold the button for 3 seconds" if job["method"] == "button" else "type the code on a keyboard plugged into the Pi, then Enter"
+        say(f"Armed: {how}.")
+        if wait_for_start(job):
+            # Marked used and saved before anything happens: one use, even if the power is cut.
+            job.update(used=True, code_sha256=None, salt=None)
+            save_job(job)
+            led.show("running")
+            up()
+            attach(job["image"])
+            say("Started: restart the other computer now. The Pi presses the boot-menu key for 2 minutes.")
+            time.sleep(2)
+            press(job["boot_key"], 480, 0.25)
+            led.show("done")
+            say("Done pressing. The USB drive stays plugged in; choose it in the boot menu if the computer asks.")
+            while True:  # keep the light on
+                time.sleep(3600)
+        problem = job_problem(job, time.time())
+    if problem:
+        say(problem)
+        led.show("refused")
+        time.sleep(120)
+
+
+def job_load(text):
+    if config().get("kind") != "carries":
+        raise ValueError('this helper was set up as "controlled from this computer", so it keeps no jobs')
+    now = time.time()
+    raw = json.loads(text)
+    created = raw.get("created")
+    if type(created) is int and now < created:
+        # A Pi with no network has no idea of the date: take it from the computer loading the job.
+        subprocess.run(["date", "-s", f"@{created}"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["fake-hwclock", "save"], check=False)
+        now = created
+    job = check_job(raw, now)
+    model = r("/proc/device-tree/model")
+    if job["method"] == "code" and ("Zero" in model or "Compute Module" in model):
+        raise ValueError("this Pi has no free USB port for a keyboard: use the button")
+    if image_sha(job["image"]) != job["sha256"]:
+        raise ValueError("the image on the Pi doesn't match the job")
+    save_job(job)
+    os.system("systemctl restart --no-block fb-arm.service")
+    print("LOADED")
+
+
+def job_cancel():
+    try:
+        os.remove(JOB)
+    except FileNotFoundError:
+        pass
+    os.system("systemctl stop --no-block fb-arm.service")
+    print("CANCELLED")
+
+
+def job_summary():
+    job = load_job()
+    if job is None:
+        return None
+    return {"image": job.get("image"), "expires": job.get("expires"), "method": job.get("method"), "problem": job_problem(job, time.time())}
+
+
 def hid(kind):
     """/dev/hidgN for the keyboard (0) or mouse (1)."""
     return "/dev/hidg0" if kind == "kbd" else "/dev/hidg1"
 
 
+def boot_config(text):
+    """config.txt with USB device mode on for every model. Raspberry Pi OS ships a host-mode
+    dwc2 line for the CM5 and `otg_mode=1` for the CM4; the latter would block device mode."""
+    lines = ["#" + line if line.strip() == "otg_mode=1" else line for line in text.split("\n")]
+    text = "\n".join(lines)
+    if "dtoverlay=dwc2,dr_mode=peripheral" not in text:
+        text = text.rstrip("\n") + "\n\n# Mix Flasher helper: USB gadget mode\n[all]\ndtoverlay=dwc2,dr_mode=peripheral"
+    return text
+
+
 def setup():
     cfg = "/boot/firmware/config.txt" if os.path.exists("/boot/firmware/config.txt") else "/boot/config.txt"
     text = r(cfg)
-    if "dtoverlay=dwc2" not in text:
-        with open(cfg, "a") as f:
-            f.write("\n# Mix Flasher helper: USB gadget mode\n[all]\ndtoverlay=dwc2,dr_mode=peripheral\n")
+    new = boot_config(text)
+    if new != text:
+        with open(cfg, "w") as f:
+            f.write(new + "\n")
     w("/etc/modules-load.d/fb-helper.conf", "dwc2\nlibcomposite\n")
     w("/etc/systemd/system/fb-helper.service",
       "[Unit]\nDescription=Mix Flasher helper (USB keyboard, mouse and drive)\nAfter=sys-kernel-config.mount\n\n"
       "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/bin/fb-helper up\n\n[Install]\nWantedBy=multi-user.target\n")
     os.system("systemctl daemon-reload && systemctl enable fb-helper.service >/dev/null 2>&1")
+    if config().get("kind") == "carries":
+        # Waits for the button or code. It does nothing at all without a loaded job.
+        user = os.environ.get("SUDO_USER", "")
+        if not user:
+            raise RuntimeError("run this with sudo from the helper's user")
+        w("/etc/systemd/system/fb-arm.service",
+          "[Unit]\nDescription=Mix Flasher helper (waits for a deliberate start)\nAfter=fb-helper.service\n\n"
+          f"[Service]\nEnvironment=SUDO_USER={user}\nExecStart=/usr/local/bin/fb-helper arm-wait\n\n[Install]\nWantedBy=multi-user.target\n")
+        os.system("systemctl daemon-reload && systemctl enable fb-arm.service >/dev/null 2>&1")
     os.makedirs(images_dir(), exist_ok=True)
     user = os.environ.get("SUDO_USER")
     if user:
@@ -169,6 +534,7 @@ def status():
     state = r(f"/sys/class/udc/{udc}/state", "not set up") if udc else "not set up"
     print(json.dumps({"gadget": bool(udc), "connected": state == "configured", "state": state,
                       "drive": os.path.basename(r(f"{G}/functions/mass_storage.drive/lun.0/file")),
+                      "kind": config().get("kind", "controlled"), "job": job_summary(), "job_state": r(STATE),
                       "images": sorted(f for f in os.listdir(images_dir()) if not f.startswith(".") and not f.endswith(".part")) if os.path.isdir(images_dir()) else []}))
 
 
@@ -183,15 +549,19 @@ def main(a):
     elif cmd == "status":
         status()
     elif cmd == "attach":
-        fd = open_image(rest[0])
-        try:
-            lun = f"{G}/functions/mass_storage.drive/lun.0"
-            w(f"{lun}/forced_eject", "1") if os.path.exists(f"{lun}/forced_eject") else None
-            # The kernel opens the very file checked above, whatever happens to the name now.
-            w(f"{lun}/file", f"/proc/self/fd/{fd}")
-        finally:
-            os.close(fd)
+        attach(rest[0])
         print(f"ATTACHED {rest[0]}")
+    elif cmd == "have":
+        try:
+            print("YES" if image_sha(rest[0]) == rest[1] else "NO")
+        except (OSError, ValueError):
+            print("NO")
+    elif cmd == "job-load":
+        job_load(rest[0])
+    elif cmd == "job-cancel":
+        job_cancel()
+    elif cmd == "arm-wait":
+        arm_wait()
     elif cmd == "detach":
         lun = f"{G}/functions/mass_storage.drive/lun.0"
         w(f"{lun}/forced_eject", "1") if os.path.exists(f"{lun}/forced_eject") else w(f"{lun}/file", "")
@@ -225,6 +595,6 @@ def main(a):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (ValueError, RuntimeError, OSError, IndexError, KeyError) as e:
+    except (ValueError, RuntimeError, OSError, IndexError, KeyError, subprocess.SubprocessError) as e:
         print(f"ERROR: {e}")
         sys.exit(1)

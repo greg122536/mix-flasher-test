@@ -25,6 +25,8 @@ The app now reads and writes: BIOS chips through the CH341A, boards, USB sticks 
 | A bad or tampered download | Every system image is checked against the publisher's checksum, from the same site, before it's written | `oslist.rs` |
 | Hands-off install wiping the wrong computer | Off unless you turn it on; you type ERASE; the password is stored only as a hash, the settings file is 0600 and deleted after | `autoinstall.rs` |
 | The Pi helper giving away the Pi | Its sudo rule allows only `fb-helper`, checked with `visudo` first; only files in `~/fb-images` can be shown to the other computer | `helper.rs`, `fb-helper` |
+| A Pi helper installing just because it was plugged in | Only a "carries everything" helper keeps a job; it needs the button held 3 s (let go first) or a typed code; one use, expiry, 10 power-ups, 5 wrong codes | `fb-helper`, `pihelper.rs` |
+| A hands-off install erasing the wrong disk | With a model or size stated, the installer stops unless exactly one built-in disk matches | `autoinstall.rs` |
 | An address turned into an SSH option | Addresses must be plain `user@host` with no spaces and can't start with `-`; every command uses `--` and quoting | `myrepos.rs` |
 | Running a stranger's code | Online projects ask before building and build in a container; README commands are only offered if they run files from the project itself, never `curl | sh` | `online.rs`, `myrepos.rs` |
 | Installing tools behind your back | Setup shows exactly what will be installed and asks for your password each time | `runner.rs`, `main.rs` |

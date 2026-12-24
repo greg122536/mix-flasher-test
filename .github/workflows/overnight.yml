@@ -112,7 +112,7 @@ jobs:
           docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src docker.io/library/rust:1-trixie bash -euc '
             apt-get update
             apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev gpgv xorriso
-            cargo test --locked -p fb-core
+            cargo test --locked -p fb-core -p mix-flasher-hub
             cargo build --locked --release
             cp target/release/mix-flasher /src/mix-flasher-arm64
           '
