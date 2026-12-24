@@ -7,6 +7,7 @@
 compile_error!("Mix Flasher runs on Linux only.");
 
 mod bios_page;
+mod corebuild_page;
 mod fold;
 mod github_page;
 mod gpu_page;
@@ -217,6 +218,11 @@ fn build(app: &adw::Application) {
         });
     }
     win.present();
+    // For screenshots in tests: open the coreboot dialog straight away.
+    if let Some(b) = std::env::var("MIX_FLASHER_TEST_COREBOOT").ok().and_then(|c| fb_core::corebuild::board(&c)) {
+        let chips = fb_core::bios::computer(b.computer).map(|c| c.chips.to_vec()).unwrap_or_default();
+        corebuild_page::open(&win, b, chips, fb_core::install::Dirs::standard().backups.join("bios"), std::rc::Rc::new(|_| {}));
+    }
 }
 
 /// "What do you want to do?": one big card per job, the way Raspberry Pi Imager and qFlipper

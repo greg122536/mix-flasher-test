@@ -72,6 +72,10 @@ Everything from outside was treated as hostile: the network, downloads, boards, 
 | App folders could be readable by other users | Others read your BIOS backups or what the live view learned about your home | Both app folders are made private (0700) every time the app starts |
 | The test workflow used movable action tags and piped install scripts into a shell | Someone changes the tag or script and runs code in the build | Actions pinned to exact commits, arduino-cli pinned with its checksum, official Rust image instead of a piped script, `--locked` builds, no stored token |
 | The SSH address check trimmed spaces before checking (found by the stress test) | A typed address with a trailing space or line break could pass | The text is checked exactly as it's used |
+| Building coreboot runs a large toolchain and downloaded code | The build reaches your files, or a changed coreboot is built | Container gets only its own work folder, no extra powers, runs as you; toolchain image pinned by digest; coreboot's release commit checked before building |
+| A built coreboot image could carry a different descriptor or ME, or lose the network address | The computer won't start, the ME region changes, or the network card loses its address | Descriptor protection left as it was; the built image must keep the backup's descriptor, ME and network firmware byte for byte, or it's refused; it still goes through the normal write checks and typed FLASH |
+| A shared coreboot setup could carry risky settings | Someone shares a setup that unlocks or changes the chip | A setup holds only three choices, checked against the list; anything else is refused |
+| Your backup copied into the build folder | Left behind with your network address and serials | Private files, deleted as soon as the build ends |
 
 Still to do, can't be fixed from here:
 

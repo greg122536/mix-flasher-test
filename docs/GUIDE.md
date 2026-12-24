@@ -33,6 +33,25 @@ chip of the machine it runs on.
 6. **Next:** write coreboot, Libreboot or Heads, or put your backup back. You type FLASH to
    confirm. Chips that need 1.8 V, and images without the parts the laptop needs, are refused.
 
+### Build my own coreboot (X230, T430, OptiPlex 9010 SFF)
+
+After every chip of the computer is backed up, "Build my own coreboot…" appears in the last step.
+
+- Choose how it starts systems: SeaBIOS (like a classic BIOS, starts almost anything) or UEFI.
+- Optionally choose a boot picture (PNG or JPEG). It's fitted to 1024×768.
+- Press Build. It needs podman (or docker). The first time it downloads coreboot's build tools
+  (about 3 GB). coreboot 26.12 is fetched and its exact release is checked. The Intel parts
+  (descriptor, ME, network firmware with your network address) come from your backup unchanged.
+- The result must be the right size and keep those parts byte for byte, or it isn't offered.
+  "Use this image" takes it to the normal write step: you still type FLASH, and a two-chip
+  computer gets each chip's part.
+- Builds are kept in `~/.local/share/mix-flasher/coreboot-builds/`, each with its settings, a
+  README and a SHA-256. "Save this setup" makes a small file you can share; it can't carry
+  anything but the computer, how it starts and whether there's a picture.
+
+The T440p/W541 and X200/T400 aren't built here (they need parts Mix Flasher doesn't fetch). Use
+Libreboot's ready-made image for them, and run Libreboot's "inject" step first.
+
 ## Projects (ESP32, Pico, Uno, Flipper Zero)
 
 1. Plug the board in. It's found by itself and the page switches to it.

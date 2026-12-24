@@ -897,6 +897,20 @@ impl BiosPage {
             ))
             .build();
         body.append(&write);
+        let build_btn = gtk::Button::with_label("Build my own coreboot\u{2026}");
+        let cb_board = c.and_then(|c| fb_core::corebuild::board(c.id));
+        if cb_board.is_some() {
+            let g = adw::PreferencesGroup::builder()
+                .title("Or build your own coreboot")
+                .description("Made from your backup, with your choice of how it starts and an optional boot picture. Built in a container, checked, then written here.")
+                .build();
+            build_btn.add_css_class("pill");
+            build_btn.set_halign(gtk::Align::Start);
+            g.add(&build_btn);
+            body.append(&g);
+        } else if let Some(why) = c.and_then(|c| fb_core::corebuild::not_here(c.id)) {
+            body.append(&dim(&format!("Building your own coreboot: {why}")));
+        }
         let pick = gtk::Button::with_label("Choose the file\u{2026}");
         pick.add_css_class("pill");
         pick.set_halign(gtk::Align::Start);
@@ -997,6 +1011,14 @@ impl BiosPage {
         {
             let go2 = go.clone();
             confirm.connect_changed(move |e| go2.set_sensitive(e.text() == "FLASH"));
+        }
+        if let Some(cb) = cb_board {
+            let take = take.clone();
+            let chips = chips.clone();
+            build_btn.connect_clicked(move |btn| {
+                let take = take.clone();
+                crate::corebuild_page::open(btn, cb, chips.clone(), backup_dir(), Rc::new(move |p: PathBuf| take(&p, false)));
+            });
         }
         let p = self.clone();
         go.connect_clicked(move |b| {
