@@ -353,41 +353,6 @@ pub fn pi_button_svg() -> String {
     s.finish("Start button: two wires")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_board_and_highlight_makes_a_complete_picture() {
-        for b in Board::ALL {
-            for h in [Highlight::None, Highlight::Port, Highlight::Boot, Highlight::Reset, Highlight::BootAndReset, Highlight::Bootsel] {
-                let svg = board_svg(b, h);
-                assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"), "{b:?} {h:?}");
-                assert_eq!(svg.matches("<svg").count(), 1);
-                assert!(!svg.contains("NaN"), "{b:?} {h:?}");
-            }
-            assert!(board_svg(b, Highlight::Port).contains("plug in here"), "{b:?} shows the port");
-        }
-        assert!(board_svg(Board::Esp32S3, Highlight::BootAndReset).contains("hold BOOT"));
-        assert!(board_svg(Board::Pico, Highlight::Bootsel).contains("BOOTSEL"));
-        assert!(board_svg(Board::Uno, Highlight::Reset).contains("press RESET"));
-    }
-
-    #[test]
-    fn pi_pictures_are_complete() {
-        for m in crate::pihelper::MODELS {
-            let svg = pi_helper_svg(m);
-            assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && svg.contains("to the other computer"), "{}", m.name);
-        }
-        let b = pi_button_svg();
-        assert!(b.contains("pin 9 (ground)") && b.contains("pin 11 (GPIO17)") && b.ends_with("</svg>"));
-    }
-
-    #[test]
-    fn titles_are_escaped() {
-        assert!(!board_svg(Board::Uno, Highlight::None).contains("& "), "ampersands must be escaped");
-    }
-}
 
 /// Pictures for the BIOS guide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,4 +431,40 @@ pub fn bios_svg(p: BiosPicture) -> String {
     }
     s.push_str("</svg>");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_board_and_highlight_makes_a_complete_picture() {
+        for b in Board::ALL {
+            for h in [Highlight::None, Highlight::Port, Highlight::Boot, Highlight::Reset, Highlight::BootAndReset, Highlight::Bootsel] {
+                let svg = board_svg(b, h);
+                assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"), "{b:?} {h:?}");
+                assert_eq!(svg.matches("<svg").count(), 1);
+                assert!(!svg.contains("NaN"), "{b:?} {h:?}");
+            }
+            assert!(board_svg(b, Highlight::Port).contains("plug in here"), "{b:?} shows the port");
+        }
+        assert!(board_svg(Board::Esp32S3, Highlight::BootAndReset).contains("hold BOOT"));
+        assert!(board_svg(Board::Pico, Highlight::Bootsel).contains("BOOTSEL"));
+        assert!(board_svg(Board::Uno, Highlight::Reset).contains("press RESET"));
+    }
+
+    #[test]
+    fn pi_pictures_are_complete() {
+        for m in crate::pihelper::MODELS {
+            let svg = pi_helper_svg(m);
+            assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && svg.contains("to the other computer"), "{}", m.name);
+        }
+        let b = pi_button_svg();
+        assert!(b.contains("pin 9 (ground)") && b.contains("pin 11 (GPIO17)") && b.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn titles_are_escaped() {
+        assert!(!board_svg(Board::Uno, Highlight::None).contains("& "), "ampersands must be escaped");
+    }
 }
