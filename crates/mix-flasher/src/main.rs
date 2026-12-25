@@ -8,6 +8,7 @@ compile_error!("Mix Flasher runs on Linux only.");
 
 mod bios_page;
 mod corebuild_page;
+mod flipper_page;
 mod fold;
 mod github_page;
 mod gpu_page;

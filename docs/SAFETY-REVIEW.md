@@ -30,6 +30,7 @@ The app now reads and writes: BIOS chips through the CH341A, boards, USB sticks 
 | An address turned into an SSH option | Addresses must be plain `user@host` with no spaces and can't start with `-`; every command uses `--` and quoting | `myrepos.rs` |
 | Running a stranger's code | Online projects ask before building and build in a container; README commands are only offered if they run files from the project itself, never `curl | sh` | `online.rs`, `myrepos.rs` |
 | Installing tools behind your back | Setup shows exactly what will be installed and asks for your password each time | `runner.rs`, `main.rs` |
+| "Check my Flipper" changing something | Only read commands plus one small test file, `/ext/.mixflasher-check`, removed again; the clock and firmware change only from their own buttons; the SD card is never formatted | `flipper.rs`, `flipper_check.rs` |
 | Wrong tool for a smart-home chip | A marking match is only a suggestion; the flashing tool's own chip check must agree before writing. Lockable chips warn that unlocking erases them | `smarthome.rs` |
 
 ## Chip safeguards (December 2026)

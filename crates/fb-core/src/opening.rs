@@ -41,6 +41,15 @@ pub static OPENINGS: &[Opening] = &[
         serial_password: true,
     },
     Opening {
+        id: "esp-ctf-box",
+        hotspot: Some("CTF-box-XXXX"),
+        address: Some("http://192.168.4.1/"),
+        login: Some("Wi-Fi password: the board makes a new one each time it starts and shows it over USB."),
+        app: "Join the board\u{2019}s Wi-Fi network, then open the address in a web browser and start hunting for flags.",
+        links: &[],
+        serial_password: true,
+    },
+    Opening {
         id: "pico-picow-light-switch",
         hotspot: Some("MixFlasher-Pico-XXXX"),
         address: Some("http://192.168.42.1/"),

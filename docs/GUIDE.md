@@ -66,6 +66,38 @@ in a container.
 
 New projects you add are sorted into the right fold by themselves.
 
+## Flipper Zero
+
+Choose **Flipper Zero** at the top of the Projects page.
+
+- **Firmware**: Unleashed (with or without its extra apps) and Momentum are in the list. Add one
+  and press **Write**. They unlock radio settings: use only frequencies and devices that are
+  legal where you live and that you own.
+- **Official firmware** (back to stock, or repair): download the update file (.tgz) from
+  flipperzero.one/update, add it with **Add a file**, and press Write. Or use qFlipper.
+- **Check my Flipper**: press **Check now**. It reports the firmware, radio, battery, SD card,
+  region and clock as OK, Warning or Problem, with what to do. It writes only a small test file
+  on the SD card and removes it. Fixes are separate buttons (install a firmware, set the
+  clock). It never formats the card: do that on the Flipper under Settings > Storage.
+- A Flipper can't run Linux or Android. Its extra software is apps (.fap) and firmwares.
+
+### Hacking tools
+
+Every board has a **Hacking tools** section (the second list on the Projects page). They're for
+your own devices and networks: they listen, scan or debug, and none of them attacks anyone else's.
+
+- **ESP32 boards:** Wi-Fi network scanner, Bluetooth scanner, Wi-Fi channel counter, Bluetooth
+  tracker finder (AirTags and others that may be following you), Wi-Fi hot and cold, and a
+  capture-the-flag box to practise web hacking on its own little network. The S3 also has
+  capturing your own Wi-Fi for Wireshark, a USB macro button, an IR remote learner, an I2C
+  scanner, a pin meter and a serial bridge.
+- **Pico:** Raspberry Pi's debug probe (SWD and serial), a mouse jiggler, a macro button that
+  types a saved line, a serial sniffer for gadgets' debug ports, an I2C scanner.
+- **Uno:** a programmer for other chips (ArduinoISP), a logic probe, an I2C scanner, and the
+  crack-the-safe game.
+- **Flipper Zero:** the community firmwares, plus "Check my Flipper…" (battery, SD card, radio,
+  firmware and clock, with buttons to fix what it can).
+
 ## My GitHub
 
 1. The first time, press **Sign in to GitHub**. A terminal window opens your browser to

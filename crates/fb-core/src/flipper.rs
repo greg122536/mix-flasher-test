@@ -8,6 +8,7 @@
 //! `/ext/update/<folder>/`, each file is compared by MD5, then `update install <folder>/update.fuf`
 //! makes the Flipper check it, restart and install it.
 
+use crate::flipper_check::{parse_space, DateTime, Replies, Space, TEST_FILE};
 use md5::{Digest, Md5};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -188,6 +189,77 @@ fn start_update_on(p: &mut (impl Read + Write), dir: &str, say: &mut dyn FnMut(&
     Ok(())
 }
 
+/// Asks the Flipper about itself for "Check my Flipper". The only thing written is a small test
+/// file on the SD card, which is removed again.
+pub fn check(port: &str, say: &mut dyn FnMut(&str)) -> Result<Replies, String> {
+    check_on(&mut open(port)?, say)
+}
+
+fn check_on(p: &mut (impl Read + Write), say: &mut dyn FnMut(&str)) -> Result<Replies, String> {
+    let wait = Duration::from_secs(10);
+    say("Reading the firmware and radio");
+    let device = ask(p, "info device", wait)?;
+    say("Reading the battery");
+    let power = ask(p, "info power", wait)?;
+    say("Reading the SD card");
+    // Counting the free space on a big card takes a while.
+    let sd = ask(p, "storage info /ext", Duration::from_secs(60))?;
+    let int = ask(p, "storage info /int", Duration::from_secs(60))?;
+    let date = ask(p, "date", wait)?;
+    let uptime = ask(p, "uptime", wait)?;
+    let sd_write = if matches!(parse_space(&sd), Space::Found { .. }) {
+        say("Testing that the card takes writes");
+        Some(test_write(p))
+    } else {
+        None
+    };
+    Ok(Replies { device, power, sd, int, date, uptime, sd_write })
+}
+
+/// Writes a small file, compares it and removes it.
+fn test_write(p: &mut (impl Read + Write)) -> Result<(), String> {
+    const BODY: &[u8] = b"Mix Flasher SD card check\n";
+    let wait = Duration::from_secs(10);
+    let remove = format!("storage remove {TEST_FILE}");
+    // An old one would be added to, not replaced.
+    ask(p, &remove, wait)?;
+    let result = (|| {
+        p.write_all(format!("storage write_chunk {TEST_FILE} {}\r", BODY.len()).as_bytes()).map_err(|e| e.to_string())?;
+        let got = read_any(p, &["Ready", PROMPT], wait).map_err(|_| "The Flipper didn't answer.".to_string())?;
+        if !got.contains("Ready") {
+            return Err("The Flipper couldn't create the file.".to_string());
+        }
+        p.write_all(BODY).map_err(|e| e.to_string())?;
+        if read_until(p, PROMPT, wait)?.contains("Storage error") {
+            return Err("Writing to it failed.".to_string());
+        }
+        let want: String = Md5::digest(BODY).iter().map(|b| format!("{b:02x}")).collect();
+        if !ask(p, &format!("storage md5 {TEST_FILE}"), wait)?.contains(&want) {
+            return Err("What was read back isn't what was written.".to_string());
+        }
+        Ok(())
+    })();
+    let removed = ask(p, &remove, wait);
+    result?;
+    if removed?.contains("Storage error") {
+        return Err(format!("The test file {TEST_FILE} couldn't be removed."));
+    }
+    Ok(())
+}
+
+/// Sets the Flipper's clock.
+pub fn set_clock(port: &str, now: DateTime) -> Result<(), String> {
+    set_clock_on(&mut open(port)?, now)
+}
+
+fn set_clock_on(p: &mut (impl Read + Write), now: DateTime) -> Result<(), String> {
+    if ask(p, &now.set_command(), Duration::from_secs(10))?.contains("New datetime is") {
+        Ok(())
+    } else {
+        Err("The Flipper didn't accept the time.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +323,12 @@ mod tests {
                     let hex: String = Md5::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
                     format!("{hex}\r\n>: ")
                 }
+                ["storage", "info", "/ext"] => "1000KiB total\r\n900KiB free\r\n>: ".to_string(),
+                ["storage", "remove", path] => {
+                    self.files.remove(*path);
+                    ">: ".to_string()
+                }
+                ["date", _, _, _] => "New datetime is: x\r\n>: ".to_string(),
                 ["update", "install", _] if self.refuse => "Verifying update package\r\nError: Hardware target mismatch. Stopping update.\r\n>: ".to_string(),
                 ["update", "install", _] => "Verifying update package\r\nOK.\r\nRestarting to apply update. BRB\r\n".to_string(),
                 _ => ">: ".to_string(),
@@ -283,5 +361,26 @@ mod tests {
         assert!(copy_update_to(&mut f, "d", &files, &mut |_| {}).unwrap_err().contains("wasn't started"));
         let mut f = FakeFlipper { refuse: true, ..Default::default() };
         assert!(start_update_on(&mut f, "d", &mut |_| {}).unwrap_err().contains("Hardware target mismatch"));
+    }
+
+    #[test]
+    fn a_check_leaves_no_file_behind_and_notices_a_bad_card() {
+        let mut f = FakeFlipper::default();
+        let r = check_on(&mut f, &mut |_| {}).unwrap();
+        assert_eq!(r.sd_write, Some(Ok(())));
+        assert!(f.files.is_empty());
+        assert_eq!(f.lines[0], "info device");
+        // Only the test file is ever written or removed.
+        assert!(f.lines.iter().filter(|l| l.contains("write") || l.contains("remove")).all(|l| l.contains(TEST_FILE)), "{:?}", f.lines);
+        let mut f = FakeFlipper { damage: true, ..Default::default() };
+        assert!(check_on(&mut f, &mut |_| {}).unwrap().sd_write.unwrap().is_err());
+        assert!(f.files.is_empty());
+    }
+
+    #[test]
+    fn the_clock_is_set_with_the_weekday() {
+        let mut f = FakeFlipper::default();
+        set_clock_on(&mut f, DateTime { year: 2026, month: 1, day: 5, hour: 9, minute: 8, second: 7 }).unwrap();
+        assert_eq!(f.lines, ["date 2026-01-05 09:08:07 1"]);
     }
 }

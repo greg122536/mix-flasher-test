@@ -628,6 +628,93 @@ pub static GUIDES: &[Guide] = &[
         ],
     },
     Guide {
+        id: "pico-uart-sniffer",
+        parts: &["Jumper wires", "The gadget\u{2019}s serial pins (TX, RX, GND), 3.3 V"],
+        steps: &[
+            "Find the gadget\u{2019}s serial pads: often 3 or 4 in a row marked TX, RX, GND (and VCC, which you leave alone).",
+            "Gadget TX to GP1 (input A), gadget RX to GP5 (input B), and GND to GND. Never connect VCC.",
+            "Power the gadget as usual, write the project, then open a serial monitor at 115200. Type a speed and press Enter if the text looks like rubbish.",
+        ],
+        safety: &["Unplug the board and the gadget before you add or move any wire.", "3.3 V signals only: measure first. 5 V serial needs a level shifter.", "Only open and listen to gadgets you own."],
+        layouts: &[
+            Layout { boards: &[Board::Pico, Board::Pico2], wires: &[
+                w("GP1", "Gadget", "TX", Color::Yellow, "input A"),
+                w("GP5", "Gadget", "RX", Color::White, "input B"),
+                w("GND", "Gadget", "GND", Color::Black, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "pico-i2c-scanner",
+        parts: &["The I2C module to check (3.3 V)", "Jumper wires"],
+        steps: &[
+            "Wire the module as in the picture, power from 3V3.",
+            "Write the project, then open a serial monitor at 115200: it lists what it finds every 3 seconds.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "3.3 V only: the Pico\u{2019}s pins are damaged by 5 V. Never join 3V3 or VBUS straight to GND."],
+        layouts: &[
+            Layout { boards: &[Board::Pico, Board::Pico2], wires: &[
+                w("3V3", "I2C module", "VCC", Color::Red, ""),
+                w("GND", "I2C module", "GND", Color::Black, ""),
+                w("GP4", "I2C module", "SDA", Color::Blue, ""),
+                w("GP5", "I2C module", "SCL", Color::Yellow, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "uno-arduino-isp",
+        parts: &["The board or chip to program (another Uno, an ATmega328P or an ATtiny85)", "Jumper wires", "10 \u{b5}F capacitor"],
+        steps: &[
+            "First write this project to the programmer Uno, with nothing else connected.",
+            "Then wire it to the target as in the picture: pin 10 to the target\u{2019}s RESET, 11 to MOSI, 12 to MISO, 13 to SCK, plus 5V and GND. On another Uno the target\u{2019}s pins have the same numbers (10 goes to RESET).",
+            "Put the 10 \u{b5}F capacitor between RESET and GND of the programmer Uno (long leg to RESET), so it doesn\u{2019}t reset itself.",
+            "Program the target with avrdude -c stk500v1 -b 19200 -P <port>, or burn a bootloader from the Arduino tools with \u{201c}Arduino as ISP\u{201d}.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "Burning fuses can lock a chip: only change fuses when you know the values are right for that chip."],
+        layouts: &[
+            Layout { boards: &[Board::Uno], wires: &[
+                w("10", "Target", "RESET", Color::Yellow, ""),
+                w("11", "Target", "MOSI (pin 11)", Color::Blue, ""),
+                w("12", "Target", "MISO (pin 12)", Color::Green, ""),
+                w("13", "Target", "SCK (pin 13)", Color::Orange, ""),
+                w("5V", "Target", "5V", Color::Red, ""),
+                w("GND", "Target", "GND", Color::Black, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "uno-logic-probe",
+        parts: &["Jumper wire as the probe", "Jumper wire for ground"],
+        steps: &[
+            "A wire from A0 is the probe. Another wire joins the Uno\u{2019}s GND to the circuit\u{2019}s ground.",
+            "Write the project, open a serial monitor at 115200, and touch the probe to the point you want to check.",
+        ],
+        safety: &["5 V circuits or lower only. Never mains, never anything above 5 V.", "Always join the grounds first."],
+        layouts: &[
+            Layout { boards: &[Board::Uno], wires: &[
+                w("A0", "Probe", "tip", Color::Yellow, "touch it to the point to check"),
+                w("GND", "Circuit", "ground", Color::Black, ""),
+            ] },
+        ],
+    },
+    Guide {
+        id: "uno-i2c-scanner",
+        parts: &["The I2C module to check", "Jumper wires"],
+        steps: &[
+            "Wire the module as in the picture. Use 3.3 V or 5 V, whichever the module says.",
+            "Write the project, then open a serial monitor at 115200: it lists what it finds every 3 seconds.",
+        ],
+        safety: &["Unplug the board before you add or move any wire.", "Never join 5V straight to GND."],
+        layouts: &[
+            Layout { boards: &[Board::Uno], wires: &[
+                w("5V", "I2C module", "VCC", Color::Red, ""),
+                w("GND", "I2C module", "GND", Color::Black, ""),
+                w("A4", "I2C module", "SDA", Color::Blue, ""),
+                w("A5", "I2C module", "SCL", Color::Yellow, ""),
+            ] },
+        ],
+    },
+    Guide {
         id: "s3-i2c-scanner",
         parts: &["The I2C module to check (3.3 V)", "Jumper wires"],
         steps: &[
@@ -1071,6 +1158,26 @@ pub static GUIDES: &[Guide] = &[
     },
     Guide {
         id: "flipper-unleashed",
+        parts: &[
+            "microSD card (in the Flipper)",
+            "USB cable",
+        ],
+        steps: &[
+            "Turn the Flipper off.",
+            "Push a microSD card into the Flipper’s card slot the way the Flipper’s manual shows, until it clicks.",
+            "Turn it on. If it asks, let it format the card (this erases the card).",
+            "Charge it at least half full, plug it in and write the firmware.",
+        ],
+        safety: &[
+            "Don’t unplug the Flipper or press buttons while the update runs.",
+            "Copy anything you want to keep off the card before formatting it.",
+        ],
+        layouts: &[
+            Layout { boards: &[Board::FlipperZero], wires: &[] },
+        ],
+    },
+    Guide {
+        id: "flipper-unleashed-clean",
         parts: &[
             "microSD card (in the Flipper)",
             "USB cable",

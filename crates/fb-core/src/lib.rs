@@ -15,6 +15,7 @@ pub mod deps;
 pub mod devices;
 pub mod disks;
 pub mod flipper;
+pub mod flipper_check;
 pub mod gpu;
 pub mod helper;
 pub mod install;

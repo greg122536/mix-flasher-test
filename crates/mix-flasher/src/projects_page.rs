@@ -117,6 +117,8 @@ pub struct ProjectsPage {
     set_up: gtk::ListBox,
     note: gtk::Label,
     write: gtk::Button,
+    /// "Check my Flipper", shown when the Flipper is the chosen board.
+    check_flipper: gtk::Button,
     board_pick: gtk::DropDown,
     folds: Rc<crate::fold::Folds>,
     // Progress
@@ -276,6 +278,9 @@ impl ProjectsPage {
         write.add_css_class("suggested-action");
         write.add_css_class("pill");
 
+        let check_flipper = gtk::Button::with_label("Check my Flipper\u{2026}");
+        check_flipper.set_halign(gtk::Align::Start);
+        check_flipper.set_visible(false);
         // Progress area.
         let step_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
         step_label.add_css_class("heading");
@@ -315,6 +320,7 @@ impl ProjectsPage {
 
         let right = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(16).margin_bottom(16).margin_start(12).margin_end(16).build();
         right.append(&queue_title);
+        right.append(&check_flipper);
         right.append(&dim("Nothing is written until you press Write. Plugging a board in never writes to it."));
         right.append(&queue_list);
         right.append(&row);
@@ -341,6 +347,7 @@ impl ProjectsPage {
             set_up,
             note,
             write: write.clone(),
+            check_flipper: check_flipper.clone(),
             board_pick: board_pick.clone(),
             progress,
             step_label,
@@ -427,6 +434,10 @@ impl ProjectsPage {
         }
         {
             let p = page.clone();
+            check_flipper.connect_clicked(move |b| crate::flipper_page::open(p.clone(), b));
+        }
+        {
+            let p = page.clone();
             write.connect_clicked(move |_| p.start_write());
         }
         {
@@ -497,6 +508,21 @@ impl ProjectsPage {
         }
     }
 
+    /// The Flipper's serial port, if one is plugged in and ready.
+    pub(crate) fn flipper_port(&self) -> Option<String> {
+        port_for(Board::FlipperZero, &self.state.borrow().devices)
+    }
+
+    /// Keeps Write off while something else is using a port. False if something already is.
+    pub(crate) fn set_busy(self: &Rc<Self>, busy: bool) -> bool {
+        if busy && self.state.borrow().running {
+            return false;
+        }
+        self.state.borrow_mut().running = busy;
+        self.refresh_queue();
+        true
+    }
+
     fn answer(&self, r: Reply) {
         if let Some(tx) = self.reply.borrow().as_ref() {
             let _ = tx.send(r);
@@ -518,13 +544,13 @@ impl ProjectsPage {
         self.log.scroll_mark_onscreen(&mark);
     }
 
-    fn set_note(&self, text: &str) {
+    pub(crate) fn set_note(&self, text: &str) {
         self.note.set_text(text);
         self.note.set_visible(!text.is_empty());
     }
 
     /// Adds an item to the current board's list. False if it doesn't fit.
-    fn add(self: &Rc<Self>, item: Item) -> bool {
+    pub(crate) fn add(self: &Rc<Self>, item: Item) -> bool {
         let Some(board) = self.state.borrow().board else {
             self.set_note("Choose a board at the top first.");
             return false;
@@ -654,6 +680,8 @@ impl ProjectsPage {
             self.queue_list.remove(&c);
         }
         let st = self.state.borrow();
+        self.check_flipper.set_visible(st.board == Some(Board::FlipperZero));
+        self.check_flipper.set_sensitive(!st.running);
         let Some(board) = st.board else {
             self.queue_title.set_text("Choose a board to see what's going on it");
             self.write.set_sensitive(false);

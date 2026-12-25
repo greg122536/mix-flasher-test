@@ -18,6 +18,7 @@ const WORDS: &[(Category, &[&str])] = &[
     (Category::Sound, &["sound", "music", "song", "songs", "buzzer", "piano", "theremin", "audio", "speaker", "tone", "melody", "synth", "midi", "radio", "fmf", "beep"]),
     (Category::Sensors, &["sensor", "sensors", "temperature", "humidity", "weather", "distance", "ultrasonic", "dht", "bme280", "thermometer", "motion", "pir", "gas", "air", "soil", "light-sensor", "accelerometer", "gps", "heart"]),
     (Category::Wireless, &["wifi", "wi-fi", "bluetooth", "ble", "lora", "meshtastic", "mqtt", "network", "web", "server", "esp-now", "espnow", "remote", "ir", "infrared", "nfc", "rfid", "zigbee", "matter", "notifier", "chat", "home-assistant"]),
+    (Category::Hacking, &["hacking", "hacker", "pentest", "security", "sniffer", "ctf", "flipper", "marauder", "jtag", "swd", "uart", "reverse", "scanner"]),
     (Category::Python, &["micropython", "circuitpython", "python", ".py"]),
     (Category::Tools, &["tool", "tools", "clock", "timer", "display", "oled", "keyboard", "macro", "mouse", "debug", "logger", "monitor", "button", "switch", "lock", "servo", "motor", "badapple", "bootloader", "firmware", "test"]),
 ];
