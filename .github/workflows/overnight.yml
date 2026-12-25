@@ -1,9 +1,11 @@
-# The overnight test: about 8 hours of chained jobs, started once (push the overnight-test
-# branch, or press "Run workflow" on the Actions tab). Each job stays under GitHub's 6 hour cap.
+# The full test: every job, about 35 minutes on a push (two 15-minute stress rounds side by
+# side). For a long soak, press "Run workflow" on the Actions tab and give more stress hours.
+# Each job stays under GitHub's 6 hour cap.
 #
 #   checks (build, lint, tests, live download check) ─┬─ sketches (every project compiles)
 #                                                      ├─ pi-arm64 (whole app built and tested on arm64)
-#                                                      └─ stress-1 (3.5 h) ── stress-2 (3.5 h)
+#                                                      ├─ stress-1 (random seed 1)
+#                                                      └─ stress-2 (random seed 2)
 #   then a summary of everything.
 name: Overnight test
 
@@ -11,8 +13,8 @@ on:
   workflow_dispatch:
     inputs:
       stress_hours:
-        description: Hours for each of the two stress rounds (max 5)
-        default: "3.5"
+        description: Hours for each of the two stress rounds (max 5; 0.25 is the quick test)
+        default: "0.25"
   push:
     branches: [main, overnight-test]
 
@@ -25,7 +27,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  STRESS_HOURS: ${{ github.event.inputs.stress_hours || '3.5' }}
+  STRESS_HOURS: ${{ github.event.inputs.stress_hours || '0.25' }}
 
 jobs:
   checks:
@@ -143,7 +145,7 @@ jobs:
           { echo "### Stress round 1"; echo '```'; grep -E "rounds|simulated|test result" stress.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   stress-2:
-    needs: stress-1
+    needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 345
     steps:

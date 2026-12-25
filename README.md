@@ -94,10 +94,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 FB_STRESS_SECS=60 cargo test --release -p fb-core stress -- --ignored   # stress tests
 ```
 
-The **Overnight test** (`.github/workflows/overnight.yml`) runs about 8 hours: build, lint,
+The **full test** (`.github/workflows/overnight.yml`) takes about 35 minutes: build, lint,
 tests, a live check that every system still downloads, every project compiled for its
-board, the whole app built and tested on arm64, and two long stress rounds. Start it from
-the Actions tab (Run workflow) or by pushing the `overnight-test` branch.
+board, the whole app built and tested on arm64, and two 15-minute stress rounds side by
+side. Start it by pushing the `overnight-test` branch, or from the Actions tab (Run
+workflow), where you can give the stress rounds more hours for a long soak.
 
 - `crates/fb-core`: everything without a window (detection, safety rules, downloads,
   learning, tests).
