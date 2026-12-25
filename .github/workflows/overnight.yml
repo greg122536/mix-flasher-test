@@ -115,7 +115,7 @@ jobs:
           platforms: arm64
       - name: Build and test on arm64 (Raspberry Pi OS 13 / Debian trixie, emulated)
         run: |
-          docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src docker.io/library/rust:1-trixie bash -euc '
+          docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src docker.io/library/rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f bash -euc '
             apt-get update
             apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev gpgv xorriso
             cargo test --locked -p fb-core -p mix-flasher-hub
