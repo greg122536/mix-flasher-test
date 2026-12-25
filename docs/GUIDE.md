@@ -183,6 +183,29 @@ measurements.
    are, like `17 ft away (± 5 ft)`. The ± is how far off it might be. More sensors make it
    smaller.
 
+**Sensor boards:** "Set up a sensor board…" (left of the Live view) puts RuView on an
+ESP32-S3, C6 or C5: it backs up the board, installs, and points it at this computer. The same
+"Wi-Fi sensing node (RuView)" is on the Projects page.
+
+**Phones, computers and cameras** on your network are shown on the plan with an icon. Cameras
+are only ever marked "possible camera": check before trusting it.
+
+**Several rooms and the whole home:** "Add a space" makes another room, each with its own plan
+and learning. "Put it next to…" says which room shares a wall with which (they get a doorway),
+and "Whole home view" shows them together.
+
+**Woods and yards:** turn on "Outdoors (woods, yard)". There are no walls; "Add a tree here"
+and the other outdoor items (bush, rock, rubble) mark what's there, and it learns where people
+stop and walk.
+
+**Wall wire scan…:** with the wall wire finder board (Projects page, ESP32 or Uno, with its
+build guide), hold it in the air and press 1, then mark spots as you move along the wall. It
+shows where a live wire is likely. It's a hint only, never a go-ahead to drill: switch off the
+circuit and use a proper detector.
+
+**Show this on a Raspberry Pi screen:** the Live view on a Pi 3 with the 3.5" touch screen.
+Set it up with `packaging/pi-hub/README.md`.
+
 **Search for people (rescue)** asks everyone to keep still and listens for breathing. It
 can't prove nobody is there and isn't a rescue device: call emergency services.
 
