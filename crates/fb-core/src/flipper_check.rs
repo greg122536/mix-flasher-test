@@ -7,10 +7,6 @@
 use crate::catalog::{self, How};
 use std::collections::BTreeMap;
 
-/// The newest official release when this was written. Official firmware isn't in the catalogue
-/// (its download place couldn't be reached to check a file), so this is only for comparing.
-pub const OFFICIAL_SEEN: &str = "1.5.1";
-
 /// The small file written and removed again to see if the SD card takes writes.
 pub const TEST_FILE: &str = "/ext/.mixflasher-check";
 
@@ -184,16 +180,13 @@ fn firmware(info: &BTreeMap<String, String>) -> Finding {
     let built = get("firmware.build.date").map(|d| format!(", built {d}")).unwrap_or_default();
     let name = format!("{fork} {version}{built}.");
     let id = match fork {
-        "Official" => None,
+        "Official" => Some("flipper-official"),
         "Unleashed" if version.ends_with('c') => Some("flipper-unleashed-clean"),
         "Unleashed" => Some("flipper-unleashed"),
         "Momentum" => Some("flipper-momentum"),
         _ => return finding(Status::Ok, TITLE, format!("{name} Mix Flasher doesn't know this firmware, so it can't say if there's a newer one.")),
     };
-    let newest = match id {
-        Some(id) => pinned(id),
-        None => Some(OFFICIAL_SEEN),
-    };
+    let newest = id.and_then(pinned);
     let (Some(newest), Some(have)) = (newest, version_key(version)) else {
         return finding(Status::Ok, TITLE, format!("{name} This looks like a development build, so it can't be compared with releases."));
     };
@@ -209,7 +202,8 @@ fn firmware(info: &BTreeMap<String, String>) -> Finding {
         let as_of = if id.is_some() { "in Mix Flasher's list" } else { "when this app was made" };
         finding(Status::Ok, TITLE, format!("{name} Not older than {newest}, the newest {as_of}."))
     };
-    out.fix = id.map(|id| Fix::Firmware { id, label: format!("{} to {}", if old { "Update" } else { "Reinstall: go" }, pinned(id).unwrap_or(newest)) });
+    // Official and up to date: nothing to offer (the list has it if wanted).
+    out.fix = id.filter(|i| old || *i != "flipper-official").map(|id| Fix::Firmware { id, label: format!("{} to {}", if old { "Update" } else { "Reinstall: go" }, pinned(id).unwrap_or(newest)) });
     out
 }
 
@@ -424,7 +418,8 @@ mod tests {
         assert_eq!(with("Momentum", "mntm-012").status, Status::Ok);
         assert_eq!(with("Momentum", "mntm-dev").status, Status::Ok);
         let official = with("Official", "1.4.3");
-        assert_eq!((official.status, official.fix), (Status::Warning, None));
+        assert_eq!(official.status, Status::Warning);
+        assert!(matches!(official.fix, Some(Fix::Firmware { id: "flipper-official", ref label }) if label == "Update to 1.5.1"), "{official:?}");
         assert!(with("SomethingElse", "7").text.contains("doesn't know"));
     }
 

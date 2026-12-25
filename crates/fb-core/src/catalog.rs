@@ -428,11 +428,11 @@ pub static FUN: &[Fun] = &[
         title: "Official firmware: go back to stock or repair",
         categories: &[Category::Tools],
         boards: &[Board::FlipperZero],
-        summary: "The firmware from Flipper Devices itself. Use qFlipper (it can also repair a Flipper that won't start), or download the official update file (.tgz) from flipperzero.one/update and add it here with \"Add a file\", then press Write. Mix Flasher doesn't download this one itself yet.",
+        summary: "The firmware from Flipper Devices itself, version 1.5.1: use it to go back from a custom firmware or to repair a Flipper that misbehaves. Checked download from Flipper's own update server; needs a microSD card in the Flipper. If the Flipper won't start at all, use qFlipper's Repair instead.",
         parts: &[],
         keywords: "firmware official stock original restore repair recover downgrade",
-        source: Source::BuiltIn,
-        how: How::Info,
+        source: Source::Project { by: "Flipper Devices", home: "https://flipperzero.one/update", licence: "GPL-3.0" },
+        how: How::FlipperUpdate { url: "https://update.flipperzero.one/builds/firmware/1.5.1/flipper-z-f7-update-1.5.1.tgz", sha256: "44d0045d0bfb83c359bb7910c639b869856997bdcda62f4276bde0cb0653fa52", size: 2_197_578 },
     },
     Fun {
         id: "flipper-other-systems",
@@ -572,6 +572,7 @@ mod tests {
             "https://github.com/OpenStickCommunity/GP2040-CE/releases/download/",
             "https://github.com/meshtastic/firmware/releases/download/",
             "https://github.com/DarkFlippers/unleashed-firmware/releases/download/",
+            "https://update.flipperzero.one/builds/firmware/",
             "https://github.com/Next-Flip/Momentum-Firmware/releases/download/",
         ]
         .iter()
@@ -605,7 +606,7 @@ mod tests {
                     assert!(known_host(url) && url.ends_with(".tgz") && size > 0, "{url}");
                     assert!(sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit()), "{url}");
                     assert_eq!(f.boards, [Board::FlipperZero]);
-                    assert!(f.title.contains("community-made"), "{}", f.title);
+                    assert!(f.title.contains("community-made") || f.id == "flipper-official", "{}", f.title);
                 }
                 How::Source { repo, commit, envs, .. } => {
                     assert!(repo.starts_with("https://github.com/") && commit.len() == 40);
